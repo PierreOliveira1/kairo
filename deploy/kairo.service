@@ -1,0 +1,28 @@
+[Unit]
+Description=Kairo — always-on autonomy runtime kernel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kairo
+Group=kairo
+ExecStart=/usr/local/bin/kairo daemon start
+Restart=on-failure
+RestartSec=5
+Environment=KAIRO_HOME=/var/lib/kairo
+Environment=KAIRO_VAULT_KEY_FILE=/etc/kairo/vault.key
+EnvironmentFile=-/etc/kairo/kairo.env
+# /etc/kairo/kairo.env must be 0600 and contain the CLI runner keys
+# (for example ANTHROPIC_API_KEY=...) passed through env_passthrough.
+StateDirectory=kairo
+WorkingDirectory=/var/lib/kairo
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/kairo
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

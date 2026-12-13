@@ -1,0 +1,9 @@
+/target
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+*.sock
+vault.enc
+vault.enc.lock
+.maestri/

@@ -1,0 +1,36 @@
+[package]
+name = "kairo-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line interface, daemon, and sandbox shims for the Kairo always-on runtime"
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "kairo"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+kairo-core = { path = "../kairo-core" }
+kairo-db = { path = "../kairo-db" }
+kairo-ipc = { path = "../kairo-ipc" }
+kairo-runners = { path = "../kairo-runners" }
+kairo-sandbox = { path = "../kairo-sandbox" }
+kairo-vault = { path = "../kairo-vault" }
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+nix.workspace = true

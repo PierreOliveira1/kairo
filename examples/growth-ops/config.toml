@@ -1,0 +1,9 @@
+[daemon]
+poll_interval_ms = 500
+lease_secs = 60
+heartbeat_secs = 20
+max_concurrent_runs = 4
+log_format = "json"
+hygiene_cron = "0 3 * * *"
+hygiene_runner = "cheap"
+max_tool_output_bytes = 8192

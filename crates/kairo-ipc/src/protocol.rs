@@ -58,6 +58,16 @@ pub enum IpcRequest {
         status: RunStatus,
         summary: String,
     },
+    ReloadAgents,
+    Shutdown,
+    AttachSession {
+        agent_id: String,
+        session_pid: Option<i64>,
+        wake_cmd: Option<String>,
+    },
+    DetachSession {
+        agent_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +136,39 @@ mod tests {
         assert!(json.contains(r#""agent_id":"agent-a""#));
         assert!(json.contains(r#""wait_secs":60"#));
         assert!(json.contains(r#""previous_token":"rt_previous""#));
+    }
+
+    #[test]
+    fn reload_and_shutdown_requests_serialize_as_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&IpcRequest::ReloadAgents).expect("serialize reload"),
+            r#"{"op":"reload_agents"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&IpcRequest::Shutdown).expect("serialize shutdown"),
+            r#"{"op":"shutdown"}"#
+        );
+    }
+
+    #[test]
+    fn attach_and_detach_session_requests_serialize_as_snake_case() {
+        let attach = IpcRequest::AttachSession {
+            agent_id: "agent-a".to_string(),
+            session_pid: Some(4242),
+            wake_cmd: Some("wake".to_string()),
+        };
+        let json = serde_json::to_string(&attach).expect("serialize attach");
+        assert!(json.contains(r#""op":"attach_session""#));
+        assert!(json.contains(r#""agent_id":"agent-a""#));
+        assert!(json.contains(r#""session_pid":4242"#));
+        assert!(json.contains(r#""wake_cmd":"wake""#));
+
+        let detach = IpcRequest::DetachSession {
+            agent_id: "agent-a".to_string(),
+        };
+        let json = serde_json::to_string(&detach).expect("serialize detach");
+        assert!(json.contains(r#""op":"detach_session""#));
+        assert!(json.contains(r#""agent_id":"agent-a""#));
     }
 
     #[test]

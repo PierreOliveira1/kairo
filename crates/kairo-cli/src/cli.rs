@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use kairo_core::{MemoryKind, RunStatus};
+use kairo_core::{MemoryKind, RunStatus, SessionDelivery};
 
 /// Always-on autonomy kernel.
 #[derive(Debug, Parser)]
@@ -35,6 +35,17 @@ pub struct Cli {
 pub enum Command {
     /// Initializes a Kairo home.
     Init,
+
+    /// Installs the conversational Kairo skill and initializes the home.
+    Install {
+        /// Client skill directory to install into.
+        #[arg(long, value_enum, default_value_t = InstallClientArg::All)]
+        client: InstallClientArg,
+
+        /// Root directory for the skill tree instead of the client defaults.
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+    },
 
     /// Controls the daemon.
     Daemon {
@@ -93,6 +104,30 @@ pub enum Command {
         /// Print the response as JSON (the run token is omitted).
         #[arg(long)]
         json: bool,
+    },
+
+    /// Attaches this live session to an agent and prints the resume package.
+    Attach {
+        /// Agent to attach.
+        id: String,
+
+        /// Host session PID (detected automatically when absent).
+        #[arg(long)]
+        pid: Option<i64>,
+
+        /// Wake command override for this attachment.
+        #[arg(long = "wake-cmd")]
+        wake_cmd: Option<String>,
+
+        /// Print the resume package as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Detaches the live session from an agent.
+    Detach {
+        /// Agent to detach.
+        id: String,
     },
 
     /// Queries and stores memories over IPC.
@@ -157,19 +192,106 @@ pub enum DaemonCommand {
         /// Processes a single drain of eligible events and exits.
         #[arg(long)]
         once: bool,
+
+        /// Detaches the daemon and returns once it answers.
+        #[arg(long)]
+        background: bool,
     },
+
+    /// Reports whether the daemon is running.
+    Status,
+
+    /// Stops the daemon gracefully.
+    Stop,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum AgentCommand {
-    /// Lists agents and their effective mode.
+    /// Lists agents with status, pending work, last run, and role summary.
     List,
+
+    /// Creates an agent conversationally and hot-reloads it.
+    Create {
+        id: String,
+
+        /// Role markdown: identity and focus, not a rigid rule list.
+        #[arg(long)]
+        role: Option<String>,
+
+        /// File containing the role markdown.
+        #[arg(long = "role-file", value_name = "PATH")]
+        role_file: Option<PathBuf>,
+
+        /// Proactive pulse cron expression.
+        #[arg(long, value_name = "CRON")]
+        pulse: Option<String>,
+
+        /// Reason stored on the proactive pulse.
+        #[arg(long = "pulse-reason", value_name = "TEXT")]
+        pulse_reason: Option<String>,
+
+        /// Session delivery mode.
+        #[arg(long, value_enum, default_value_t = DeliveryArg::Pull)]
+        delivery: DeliveryArg,
+
+        /// Wake command for wake delivery or an attach override.
+        #[arg(long = "wake-cmd", value_name = "CMD")]
+        wake_cmd: Option<String>,
+
+        /// Keeps the agent active without an attached session.
+        #[arg(long)]
+        always_on: bool,
+    },
+
+    /// Prints or replaces an agent role.
+    Role {
+        id: String,
+
+        /// Replace the role with this markdown text.
+        #[arg(long = "set", value_name = "TEXT")]
+        set: Option<String>,
+
+        /// Replace the role from this file.
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+
+        /// Replace the role with stdin.
+        #[arg(long)]
+        stdin: bool,
+    },
+
+    /// Deletes an agent and its schedules.
+    Delete { id: String },
 
     /// Pauses an agent.
     Pause { id: String },
 
     /// Resumes a paused agent.
     Resume { id: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum InstallClientArg {
+    Claude,
+    Agents,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum DeliveryArg {
+    Pull,
+    Wake,
+}
+
+impl From<DeliveryArg> for SessionDelivery {
+    fn from(value: DeliveryArg) -> Self {
+        match value {
+            DeliveryArg::Pull => SessionDelivery::Pull,
+            DeliveryArg::Wake => SessionDelivery::Wake,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]

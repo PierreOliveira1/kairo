@@ -719,6 +719,7 @@ version = "0.1.0"
 dependencies = [
  "kairo-core",
  "rusqlite",
+ "serde",
  "tempfile",
  "thiserror",
  "tokio",

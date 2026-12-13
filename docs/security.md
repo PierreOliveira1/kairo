@@ -9,7 +9,7 @@ and, just as importantly, what it does not.
 Assets:
 
 - the SQLite database (`kairo.db`) with events, leases, runs, memories,
-  schedules, and agent overrides;
+  schedules, agent overrides, and session attachments;
 - session tokens in `<home>/sessions/`;
 - the integrity of the event queue and the correctness of budgets and
   circuit breakers;
@@ -27,6 +27,7 @@ Trusted:
 
 - `config.toml` and `agent.toml`, including `session.wake_cmd`, hook shell
   targets, and `triage.prefilter_cmd` written by the operator;
+- `ROLE.md` files and the installed conversational skill;
 - the Kairo binary and the OS.
 
 Non-goals: defending against root, kernel compromise, a compromised model
@@ -52,6 +53,9 @@ budgets, and memories; it does not take over the harness.
   with a cleared environment and their own process group, and untrusted event
   data is never interpolated into the command.
 - **Schedule integrity.** Agent IPC cannot cancel a `cfg:*` schedule.
+- **Live presence.** Attachments are keyed to the agent and host PID; for an
+  agent with `require_attach = true`, a dead session is removed and stops
+  receiving wakes and cron pulses.
 - **Runaway protection.** Daily budgets, wakeup-chain limits, entity cooldowns,
   and retry limits stop loops that would otherwise consume unbounded tokens.
 - **Memory isolation.** Hygiene preserves entity scope and never merges entity
@@ -112,6 +116,19 @@ created atomically with mode `0600`.
 - `kairo run finish` removes the token file. An expired lease revokes the token
   and further calls return `lease_expired`.
 
+## Session attachments
+
+`kairo attach` records the host session PID in `session_attachments`. The daemon
+probes the PID with a signal-0 liveness check and removes the attachment when
+the process is gone. This is presence tracking, not authentication: it says
+"this session is here", not "this session may do anything". The attachment is
+reachable only through the `0600` daemon socket.
+
+`ROLE.md` is identity and path text, not a hard rule engine. It is injected as
+`# Role` in the prompt and returned by `kairo attach`. Treat it as trusted
+operator configuration, keep it free of secrets, and remember that a role can
+still steer the model through prompt context.
+
 ## Workspace containment
 
 A workspace is rejected at run time when it:
@@ -152,6 +169,10 @@ creates them with deterministic `cfg:*` IDs and rejects `kairo schedule cancel`
 for those IDs with `forbidden`. An agent can still choose how to act on the
 resulting event, but it cannot silence the pulse itself.
 
+When `session.require_attach = true` and no session is attached, the daemon
+suppresses wakes and advances cron pulses without enqueueing events. External
+`kairo emit` events stay queued until the next `kairo attach`.
+
 Runaway loops are bounded by:
 
 - `budget.max_usd_per_day`;
@@ -186,6 +207,8 @@ global memory.
   and credentials are outside Kairo's control.
 - A same-UID process can read `kairo.db`, the session token directory, and the
   agent configuration if OS permissions allow it.
+- Attachment liveness is best-effort. PID reuse can delay the transition to
+  `offline` until the next probe or an explicit `kairo detach`.
 - The admin gate is defense in depth, not an absolute boundary: a same-UID
   process can unset `KAIRO_RUN_TOKEN` or invoke the binary directly.
 - Operator shell commands (`wake_cmd`, hooks, prefilter) are trusted code. A

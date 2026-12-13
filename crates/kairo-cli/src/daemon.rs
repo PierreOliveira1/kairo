@@ -2,27 +2,30 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
 use kairo_core::{
     load_all_agents, load_global_config, next_cron_epoch_ms, now_epoch_ms, utc_start_of_day_ms,
     AgentConfig, AgentMode, AgentScheduleConfig, EventStatus, GlobalConfig, KairoPaths,
-    RunCompletion, RunStatus, SessionDelivery,
+    RunCompletion, RunStatus,
 };
-use kairo_db::{ClaimedEvent, ConfigScheduleSync, DbError, DbHandle};
+use kairo_db::{ClaimedEvent, ConfigScheduleSync, DbError, DbHandle, SessionAttachment};
 use kairo_ipc::IpcServer;
 use serde_json::json;
 use tokio::sync::{watch, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::Instrument;
 
+use crate::agent_mgmt;
 use crate::hooks::{dispatch_hook_best_effort, HookEvent};
 use crate::hygiene::run_memory_hygiene;
 use crate::ipc_handler::{ActiveRunRegistry, DaemonIpcHandler};
 use crate::session;
 use crate::triage::{run_triage, TriageOutcome};
+
+pub(crate) type SharedAgents = Arc<RwLock<HashMap<String, AgentConfig>>>;
 
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 const MAX_EVENT_RETRIES: u64 = 3;
@@ -39,7 +42,7 @@ pub struct Daemon {
     paths: KairoPaths,
     db: DbHandle,
     global: GlobalConfig,
-    agents: HashMap<String, AgentConfig>,
+    agents: SharedAgents,
     registry: ActiveRunRegistry,
     ready_notify: Arc<Notify>,
     last_wake_at: Arc<Mutex<HashMap<String, i64>>>,
@@ -72,7 +75,7 @@ impl Daemon {
             paths,
             db,
             global,
-            agents,
+            agents: Arc::new(RwLock::new(agents)),
             registry: ActiveRunRegistry::default(),
             ready_notify: Arc::new(Notify::new()),
             last_wake_at: Arc::new(Mutex::new(HashMap::new())),
@@ -92,14 +95,19 @@ impl Daemon {
 
     async fn run_once_with_ipc(&self) -> anyhow::Result<usize> {
         self.sync_all_config_schedules().await?;
+        let live_attachments = self.prune_dead_attachments().await?;
+        let paused_agents = self.paused_agents().await?;
+        let offline_agents = self.offline_agents(&live_attachments);
+        let mut skip_agents = paused_agents.clone();
+        skip_agents.extend(offline_agents.iter().cloned());
+
         self.db
-            .fire_due_schedules(now_epoch_ms())
+            .fire_due_schedules_with_skip(now_epoch_ms(), skip_agents)
             .await
             .context("fire due schedules")?;
 
         let context = Arc::new(self.execution_context());
         let semaphore = Arc::new(Semaphore::new(self.max_concurrency()));
-        let paused_agents = self.paused_agents().await?;
         let mut workers = JoinSet::new();
         let mut executed = 0;
 
@@ -133,7 +141,8 @@ impl Daemon {
             }
         }
 
-        self.wake_ready_agents(&paused_agents).await;
+        self.wake_ready_agents(&paused_agents, &offline_agents, &live_attachments)
+            .await;
         self.drain_in_flight_wakes().await;
 
         Ok(executed)
@@ -148,9 +157,9 @@ impl Daemon {
             self.db.clone(),
             self.registry.clone(),
             self.paths.clone(),
-            Arc::new(self.agents.clone()),
+            Arc::clone(&self.agents),
             Arc::clone(&self.ready_notify),
-            shutdown_rx.clone(),
+            shutdown.clone(),
         ));
         let handle = tokio::spawn(async move {
             if let Err(error) = server.serve(handler, shutdown_rx).await {
@@ -163,6 +172,7 @@ impl Daemon {
     pub async fn run_forever(&self) -> anyhow::Result<()> {
         self.sync_all_config_schedules().await?;
         let (shutdown_ipc, ipc_server) = self.start_ipc_server()?;
+        let mut ipc_shutdown = shutdown_ipc.subscribe();
         let context = Arc::new(self.execution_context());
         let semaphore = Arc::new(Semaphore::new(self.max_concurrency()));
         let base_interval = Duration::from_millis(self.global.daemon.poll_interval_ms.max(1));
@@ -178,15 +188,14 @@ impl Daemon {
                     tracing::info!("shutdown signal received");
                     break;
                 }
+                _ = ipc_shutdown.changed() => {
+                    tracing::info!("shutdown requested over IPC");
+                    break;
+                }
                 _ = tokio::time::sleep(next_sleep) => {}
             }
 
             let mut cycle_ok = true;
-
-            if let Err(error) = self.db.fire_due_schedules(now_epoch_ms()).await {
-                tracing::error!(%error, "failed to fire schedules; retrying");
-                cycle_ok = false;
-            }
 
             let paused_agents = match self.paused_agents().await {
                 Ok(paused_agents) => Some(paused_agents),
@@ -196,6 +205,36 @@ impl Daemon {
                     None
                 }
             };
+            let live_attachments = match self.prune_dead_attachments().await {
+                Ok(live) => Some(live),
+                Err(error) => {
+                    tracing::error!(%error, "failed to read live attachments; retrying");
+                    cycle_ok = false;
+                    None
+                }
+            };
+
+            let (offline_agents, skip_agents) =
+                match (paused_agents.as_ref(), live_attachments.as_ref()) {
+                    (Some(paused), Some(live)) => {
+                        let offline = self.offline_agents(live);
+                        let mut skip = paused.clone();
+                        skip.extend(offline.iter().cloned());
+                        (Some(offline), Some(skip))
+                    }
+                    _ => (None, None),
+                };
+
+            if let Some(skip_agents) = skip_agents.as_ref() {
+                if let Err(error) = self
+                    .db
+                    .fire_due_schedules_with_skip(now_epoch_ms(), skip_agents.clone())
+                    .await
+                {
+                    tracing::error!(%error, "failed to fire schedules; retrying");
+                    cycle_ok = false;
+                }
+            }
 
             if let Some(due_at) = next_hygiene_at {
                 if now_epoch_ms() >= due_at {
@@ -215,13 +254,13 @@ impl Daemon {
                     }
 
                     if free {
-                        if let Some(paused) = paused_agents.as_ref() {
+                        if let Some(skip_agents) = skip_agents.clone() {
                             hygiene_task = Some(tokio::spawn(run_hygiene_cycle(
                                 self.paths.clone(),
                                 self.db.clone(),
                                 self.global.clone(),
-                                Arc::new(self.agents.clone()),
-                                paused.clone(),
+                                Arc::new(self.agents_snapshot()),
+                                skip_agents,
                             )));
                         }
                     }
@@ -259,7 +298,11 @@ impl Daemon {
                     }
                 }
 
-                self.wake_ready_agents(&paused_agents).await;
+                if let (Some(offline), Some(live)) =
+                    (offline_agents.as_ref(), live_attachments.as_ref())
+                {
+                    self.wake_ready_agents(&paused_agents, offline, live).await;
+                }
             }
 
             while let Some(result) = workers.try_join_next() {
@@ -297,45 +340,56 @@ impl Daemon {
     }
 
     async fn sync_all_config_schedules(&self) -> anyhow::Result<()> {
-        let now_ms = now_epoch_ms();
-        for (agent_id, agent) in &self.agents {
-            let mut schedules = Vec::with_capacity(agent.schedules.len());
-            for schedule in &agent.schedules {
-                let next_run_at =
-                    next_cron_epoch_ms(&schedule.cron, now_ms).with_context(|| {
-                        format!(
-                            "compute the next run for schedule '{}' of agent '{agent_id}'",
-                            schedule.id
-                        )
-                    })?;
-                let payload_json = config_schedule_payload(schedule).with_context(|| {
-                    format!(
-                        "build the payload for schedule '{}' of agent '{agent_id}'",
-                        schedule.id
-                    )
-                })?;
-                schedules.push(ConfigScheduleSync {
-                    id: format!("cfg:{agent_id}:{}", schedule.id),
-                    entity_id: schedule.entity.clone(),
-                    cron_expr: schedule.cron.clone(),
-                    next_run_at,
-                    event_type: schedule.event_type.clone(),
-                    payload_json,
-                    enabled: schedule.enabled,
-                });
-            }
-            self.db
-                .sync_config_schedules(agent_id.clone(), schedules, now_ms)
-                .await
-                .with_context(|| format!("sync config schedules for agent '{agent_id}'"))?;
-        }
+        sync_config_schedules(&self.db, &self.agents_snapshot()).await
+    }
 
-        let active_agents: HashSet<String> = self.agents.keys().cloned().collect();
-        self.db
-            .disable_orphan_config_schedules(active_agents)
+    fn agents_snapshot(&self) -> HashMap<String, AgentConfig> {
+        self.agents
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    async fn prune_dead_attachments(&self) -> anyhow::Result<HashMap<String, SessionAttachment>> {
+        let attachments = self
+            .db
+            .list_session_attachments()
             .await
-            .context("disable config schedules for removed agents")?;
-        Ok(())
+            .context("list live session attachments")?;
+        let mut live = HashMap::new();
+        for attachment in attachments {
+            if let Some(pid) = attachment.session_pid {
+                if !agent_mgmt::is_pid_alive(pid) {
+                    tracing::info!(
+                        agent_id = %attachment.agent_id,
+                        pid,
+                        "live session closed; dropping attachment"
+                    );
+                    self.db
+                        .detach_session(attachment.agent_id.clone())
+                        .await
+                        .with_context(|| {
+                            format!("detach closed session for '{}'", attachment.agent_id)
+                        })?;
+                    continue;
+                }
+            }
+            live.insert(attachment.agent_id.clone(), attachment);
+        }
+        Ok(live)
+    }
+
+    fn offline_agents(
+        &self,
+        live_attachments: &HashMap<String, SessionAttachment>,
+    ) -> HashSet<String> {
+        self.agents_snapshot()
+            .into_iter()
+            .filter(|(agent_id, agent)| {
+                agent.session.require_attach && !live_attachments.contains_key(agent_id)
+            })
+            .map(|(agent_id, _)| agent_id)
+            .collect()
     }
 
     fn execution_context(&self) -> ExecutionContext {
@@ -343,11 +397,8 @@ impl Daemon {
             paths: self.paths.clone(),
             db: self.db.clone(),
             global: self.global.clone(),
-            agents: Arc::new(self.agents.clone()),
-            registry: self.registry.clone(),
+            agents: Arc::clone(&self.agents),
             ready_notify: Arc::clone(&self.ready_notify),
-            last_wake_at: Arc::clone(&self.last_wake_at),
-            in_flight_wakes: Arc::clone(&self.in_flight_wakes),
         }
     }
 
@@ -368,9 +419,10 @@ impl Daemon {
             .get_agent_modes()
             .await
             .context("read agent modes")?;
+        let agents = self.agents_snapshot();
 
         let mut paused = HashSet::new();
-        for (agent_id, config) in &self.agents {
+        for (agent_id, config) in &agents {
             let mode = overrides
                 .get(agent_id)
                 .copied()
@@ -391,22 +443,39 @@ impl Daemon {
         self.global.daemon.max_concurrent_runs.max(1)
     }
 
-    async fn wake_ready_agents(&self, paused_agents: &HashSet<String>) {
+    async fn wake_ready_agents(
+        &self,
+        paused_agents: &HashSet<String>,
+        offline_agents: &HashSet<String>,
+        live_attachments: &HashMap<String, SessionAttachment>,
+    ) {
         let now_ms = now_epoch_ms();
-        for (agent_id, agent) in &self.agents {
-            if paused_agents.contains(agent_id)
-                || agent.effective_delivery() != SessionDelivery::Wake
-            {
+        for (agent_id, agent) in self.agents_snapshot() {
+            if paused_agents.contains(&agent_id) || offline_agents.contains(&agent_id) {
                 continue;
             }
+            let config_wake = if agent.session.delivery == kairo_core::SessionDelivery::Wake {
+                agent.session.wake_cmd.as_deref()
+            } else {
+                None
+            };
+            let wake_cmd = live_attachments
+                .get(&agent_id)
+                .and_then(|attachment| attachment.wake_cmd.as_deref())
+                .or(config_wake)
+                .filter(|cmd| !cmd.trim().is_empty());
+            let Some(wake_cmd) = wake_cmd else {
+                continue;
+            };
             maybe_wake_agent(
                 &self.paths,
                 &self.db,
                 &self.registry,
                 &self.last_wake_at,
                 &self.in_flight_wakes,
-                agent_id,
-                agent,
+                &agent_id,
+                &agent,
+                wake_cmd,
                 now_ms,
             )
             .await;
@@ -437,16 +506,78 @@ impl Daemon {
     }
 }
 
+pub(crate) async fn reload_agents_into(
+    paths: &KairoPaths,
+    db: &DbHandle,
+    agents_lock: &SharedAgents,
+) -> anyhow::Result<usize> {
+    let mut agents = HashMap::new();
+    for agent in load_all_agents(&paths.agents_dir()).context("load agents")? {
+        let id = agent.agent.id.clone();
+        if agents.insert(id.clone(), agent).is_some() {
+            bail!("duplicate agent id: {id}");
+        }
+    }
+    let count = agents.len();
+    {
+        let mut guard = agents_lock
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = agents.clone();
+    }
+    sync_config_schedules(db, &agents).await?;
+    Ok(count)
+}
+
+pub(crate) async fn sync_config_schedules(
+    db: &DbHandle,
+    agents: &HashMap<String, AgentConfig>,
+) -> anyhow::Result<()> {
+    let now_ms = now_epoch_ms();
+    for (agent_id, agent) in agents {
+        let mut schedules = Vec::with_capacity(agent.schedules.len());
+        for schedule in &agent.schedules {
+            let next_run_at = next_cron_epoch_ms(&schedule.cron, now_ms).with_context(|| {
+                format!(
+                    "compute the next run for schedule '{}' of agent '{agent_id}'",
+                    schedule.id
+                )
+            })?;
+            let payload_json = config_schedule_payload(schedule).with_context(|| {
+                format!(
+                    "build the payload for schedule '{}' of agent '{agent_id}'",
+                    schedule.id
+                )
+            })?;
+            schedules.push(ConfigScheduleSync {
+                id: format!("cfg:{agent_id}:{}", schedule.id),
+                entity_id: schedule.entity.clone(),
+                cron_expr: schedule.cron.clone(),
+                next_run_at,
+                event_type: schedule.event_type.clone(),
+                payload_json,
+                enabled: schedule.enabled,
+            });
+        }
+        db.sync_config_schedules(agent_id.clone(), schedules, now_ms)
+            .await
+            .with_context(|| format!("sync config schedules for agent '{agent_id}'"))?;
+    }
+
+    let active_agents: HashSet<String> = agents.keys().cloned().collect();
+    db.disable_orphan_config_schedules(active_agents)
+        .await
+        .context("disable config schedules for removed agents")?;
+    Ok(())
+}
+
 #[derive(Clone)]
 struct ExecutionContext {
     paths: KairoPaths,
     db: DbHandle,
     global: GlobalConfig,
-    agents: Arc<HashMap<String, AgentConfig>>,
-    registry: ActiveRunRegistry,
+    agents: SharedAgents,
     ready_notify: Arc<Notify>,
-    last_wake_at: Arc<Mutex<HashMap<String, i64>>>,
-    in_flight_wakes: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
 }
 
 impl ExecutionContext {
@@ -464,7 +595,13 @@ impl ExecutionContext {
             lock_key,
         } = claimed;
 
-        let Some(agent) = self.agents.get(&event.agent_id) else {
+        let agent = self
+            .agents
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&event.agent_id)
+            .cloned();
+        let Some(agent) = agent else {
             let message = format!("agent '{}' is not configured", event.agent_id);
             return self
                 .fail_run(&run_id, &event.id, &lock_key, None, message)
@@ -476,7 +613,7 @@ impl ExecutionContext {
                 "wakeup_depth {} exceeds max_wakeups_chain {}",
                 event.wakeup_depth, agent.budget.max_wakeups_chain
             );
-            self.fail_run(&run_id, &event.id, &lock_key, Some(agent), message.clone())
+            self.fail_run(&run_id, &event.id, &lock_key, Some(&agent), message.clone())
                 .await?;
             dispatch_hook_best_effort(
                 agent.hooks.on_escalation.as_deref(),
@@ -499,7 +636,7 @@ impl ExecutionContext {
         if failed_runs >= MAX_EVENT_RETRIES {
             let message = format!("event exceeded the {MAX_EVENT_RETRIES} attempt limit");
             return self
-                .fail_run(&run_id, &event.id, &lock_key, Some(agent), message)
+                .fail_run(&run_id, &event.id, &lock_key, Some(&agent), message)
                 .await;
         }
 
@@ -542,7 +679,7 @@ impl ExecutionContext {
                 workspace.display()
             );
             return self
-                .fail_run(&run_id, &event.id, &lock_key, Some(agent), message)
+                .fail_run(&run_id, &event.id, &lock_key, Some(&agent), message)
                 .await;
         }
 
@@ -552,7 +689,7 @@ impl ExecutionContext {
                 workspace.display()
             );
             return self
-                .fail_run(&run_id, &event.id, &lock_key, Some(agent), message)
+                .fail_run(&run_id, &event.id, &lock_key, Some(&agent), message)
                 .await;
         }
 
@@ -598,7 +735,7 @@ impl ExecutionContext {
             result = run_triage(
                 &self.db,
                 &self.global,
-                agent,
+                &agent,
                 &event,
                 &workspace,
             ) => result.context("run event triage")?,
@@ -679,20 +816,6 @@ impl ExecutionContext {
         }
 
         self.ready_notify.notify_waiters();
-
-        if agent.effective_delivery() == SessionDelivery::Wake {
-            maybe_wake_agent(
-                &self.paths,
-                &self.db,
-                &self.registry,
-                &self.last_wake_at,
-                &self.in_flight_wakes,
-                &event.agent_id,
-                agent,
-                now_epoch_ms(),
-            )
-            .await;
-        }
 
         Ok(())
     }
@@ -837,12 +960,9 @@ async fn maybe_wake_agent(
     in_flight_wakes: &Mutex<HashMap<String, JoinHandle<()>>>,
     agent_id: &str,
     agent: &AgentConfig,
+    wake_cmd: &str,
     now_ms: i64,
 ) {
-    if agent.effective_delivery() != SessionDelivery::Wake {
-        return;
-    }
-
     {
         let mut guard = in_flight_wakes.lock().await;
         guard.retain(|_, handle| !handle.is_finished());
@@ -856,15 +976,6 @@ async fn maybe_wake_agent(
     }
 
     let session = agent.effective_session();
-    let Some(wake_cmd) = session
-        .wake_cmd
-        .as_deref()
-        .filter(|cmd| !cmd.trim().is_empty())
-    else {
-        tracing::warn!(agent_id, "wake delivery has no wake_cmd");
-        return;
-    };
-
     let cooldown_ms =
         i64::try_from(session.wake_cooldown_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
 

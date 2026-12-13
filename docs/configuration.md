@@ -7,7 +7,8 @@ Kairo reads two TOML sources from the Kairo home:
 ├── config.toml              # daemon behavior and optional model access
 ├── agents/
 │   └── <agent-id>/
-│       └── agent.toml       # identity, session, budget, triage, schedules, hooks
+│       ├── agent.toml       # identity, session, budget, triage, schedules, hooks
+│       └── ROLE.md          # optional role text, injected as # Role
 ├── skills/
 ├── workspaces/
 ├── sessions/
@@ -17,9 +18,10 @@ Kairo reads two TOML sources from the Kairo home:
 ```
 
 `kairo init` creates a working `config.toml` and
-`agents/example/agent.toml` without overwriting existing files. The daemon does
-not start with invalid configuration: loading is strict and errors are
-surfaced.
+`agents/example/agent.toml` without overwriting existing files. `kairo install`
+does the same and also writes the conversational skill for Claude Code or the
+agents directory. The daemon does not start with invalid configuration: loading
+is strict and errors are surfaced.
 
 ## `config.toml`
 
@@ -97,6 +99,16 @@ skills = ["skills/core-always-on.md", "skills/memory-hygiene.md"]
 `kairo agent pause <id>` and `kairo agent resume <id>` persist an override in
 SQLite. A paused agent releases no work.
 
+### Role
+
+`agents/<id>/ROLE.md` is optional identity text: who the agent is, what it owns,
+and how it should approach work. It is not a hard rule engine. The daemon
+injects it as `# Role` into the run prompt and `kairo attach` returns it whole.
+
+`kairo agent create --role <TEXT>` or `--role-file <PATH>` writes the file, and
+`kairo agent role <id> --set|--file|--stdin` shows or replaces it. Manual agents
+can omit `ROLE.md`; the prompt then has no `# Role` section.
+
 ### Budget and circuit breakers
 
 ```toml
@@ -134,6 +146,7 @@ wake_cooldown_secs = 10
 | `wake_cmd` | when `delivery = "wake"` | absent | Operator shell command template; only `{{agent_id}}` is substituted; must return quickly (killed after 15 s) |
 | `wake_cooldown_secs` | no | `10` | Minimum seconds between wake commands for the same agent |
 | `lease_secs` | no | `300` | Session lease in seconds; must be within `10..=86400` (24 h) |
+| `require_attach` | no | `false` for manual files; `true` for agents created by `kairo agent create` | When `true`, the agent is `offline` until `kairo attach`; wakes are suppressed and cron pulses are skipped |
 
 `wake_cmd` runs through `/bin/sh -c` with a cleared environment and its own
 process group. The daemon dispatches it asynchronously: it does not block the
@@ -164,6 +177,13 @@ paused, no session run is active, and `wake_cooldown_secs` has elapsed. It does
 not claim the event; the woken session calls `kairo next`.
 
 `lease_secs` accepts `10` to `86400` seconds (24 hours) and defaults to `300`.
+
+`require_attach` defaults to `false` in hand-written files for backward
+compatibility. `kairo agent create` writes `true` so the agent only runs while a
+session is attached; pass `--always-on` to write `false` instead. While an agent
+with `require_attach = true` has no live attachment, the daemon suppresses
+wakes, skips its cron pulses, and leaves externally emitted events queued until
+the next `kairo attach`.
 
 ### Session tokens
 

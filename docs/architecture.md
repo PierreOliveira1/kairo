@@ -31,6 +31,10 @@ never runs the agent's harness or starts a coding session.
 | `pull` (default) | The session asks for work with `kairo next` or `kairo wait`. |
 | `wake` | Same as `pull`, plus the daemon runs the operator's `wake_cmd` when a triaged event is ready for an idle session. |
 
+An agent may have `agents/<id>/ROLE.md`. The daemon injects it as `# Role` in the
+run prompt and `kairo attach` returns it whole. The role is identity and path
+context, not a hard rule engine.
+
 ### Session lifecycle
 
 1. `kairo next --agent <id>` sends a non-blocking claim to the daemon.
@@ -55,6 +59,37 @@ never runs the agent's harness or starts a coding session.
 A session can have only one active run. A second claim returns
 `active_run_exists` and does not extend the previous lease; the session must
 finish the previous run first.
+
+### Presence and attachments
+
+`kairo attach <id>` registers the agent in `session_attachments` with the host
+session PID. The PID is detected by walking up from the CLI process past
+`sh -c`/`bash -c` subshells, or supplied with `--pid`. `kairo detach` removes
+the row.
+
+The daemon probes the PID with a signal-0 liveness check. When it is gone
+(`ESRCH`), the attachment is removed. An agent with `require_attach = true`
+becomes `offline`: wakes are suppressed, and `fire_due_schedules` advances each
+`next_run_at` without enqueueing pulses. External `kairo emit` events stay
+queued until the next attach. An always-on agent (`require_attach = false`)
+remains `active` and is not gated on an attachment.
+
+An attachment returns the resume package: `ROLE.md`, the last five runs, the ten
+most recent memories, active schedules, and pending events.
+
+`session.require_attach` controls the offline state. Hand-written agents default
+to `false` (always-on). `kairo agent create` writes `true`; `--always-on`
+writes `false`.
+
+`kairo agent list` reports `online`, `offline`, `active`, or `paused`. `active`
+is an always-on agent without a live attachment.
+
+### Hot reload
+
+`kairo agent create` and `kairo agent delete` send `ReloadAgents`. The daemon
+reloads `agents/*/agent.toml` into the shared agent map and resyncs
+`[[schedules]]` without restarting. Deleting an agent removes its attachment and
+disables its orphan `cfg:*` schedules.
 
 ### Push wake
 
@@ -140,7 +175,7 @@ The database is opened with `journal_mode=WAL`, `synchronous=NORMAL`,
 dedicated thread owns the write connection and receives commands over a bounded
 `mpsc` channel. Every mutation is serialized through that actor.
 
-The initial schema (v1) has six regular tables plus one FTS5 index:
+The initial schema (v1) has seven regular tables plus one FTS5 index:
 
 | Table | Purpose |
 | --- | --- |
@@ -150,6 +185,7 @@ The initial schema (v1) has six regular tables plus one FTS5 index:
 | `memories` | Durable memories: agent/entity scope, kind, confidence, TTL, archive flag |
 | `schedules` | One-shot and cron schedules: `sch_*` from the agent, `cfg:*` from `agent.toml` |
 | `agent_overrides` | Persisted mode overrides per agent |
+| `session_attachments` | Live presence: agent id, host session PID, wake command, attach and last-seen timestamps |
 | `memories_fts` (virtual) | FTS5 index over memory content/entity/kind, kept in sync by triggers |
 
 `memories_fts` is an external-content FTS5 table; insert, update, and delete
@@ -183,6 +219,7 @@ priority DESC)`, so claims select ready events without scanning the queue.
 - Events: `pending`, `processing`, `done`, `ignored`, `failed`.
 - Runs: `running`, `done`, `waiting`, `escalated`, `failed`.
 - Run stages: `triage`, `execute`, `hygiene`.
+- Agent status: `online`, `offline`, `active`, `paused`.
 
 ## IPC protocol
 
@@ -195,8 +232,9 @@ priority DESC)`, so claims select ready events without scanning the queue.
 - Hook timeout: 15 s.
 
 Requests: `Ping`, `ClaimWork`, `RunHeartbeat`, `RunFinish`, `MemQuery`,
-`MemPut`, `ScheduleAdd`, `ScheduleCancel`, and `ScheduleList`. Responses are
-tagged by `status` (`ok` or `err`).
+`MemPut`, `ScheduleAdd`, `ScheduleCancel`, `ScheduleList`, `AttachSession`,
+`DetachSession`, `ReloadAgents`, and `Shutdown`. Responses are tagged by
+`status` (`ok` or `err`).
 
 Agent requests carry a run token: the session token from
 `<home>/sessions/<agent_id>.token`, or an explicit `KAIRO_RUN_TOKEN`. The daemon

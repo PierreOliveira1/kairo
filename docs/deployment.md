@@ -1,7 +1,24 @@
 # Deployment guide
 
 This guide covers a production daemon on Linux (systemd) and macOS (launchd).
-The daemon is a single foreground process; the init system supervises it.
+The daemon is a single process. Run it in the foreground under an init system,
+or use `kairo daemon start --background` for a local workstation.
+
+## Local daemon
+
+For a single-user workstation, install the conversational skill and run the
+daemon in the background:
+
+```bash
+kairo install
+kairo daemon start --background
+kairo daemon status
+```
+
+`kairo install` writes the skill to `~/.claude/skills/kairo/SKILL.md` and
+`~/.agents/skills/kairo/SKILL.md` and initializes `~/.kairo` idempotently. Use
+`kairo daemon stop` for a graceful shutdown. Use systemd or launchd for an
+always-on production service.
 
 ## Linux with systemd
 
@@ -84,8 +101,16 @@ session runs the same `kairo` binary:
 
 ```bash
 export KAIRO_HOME=/var/lib/kairo
+kairo attach example
 kairo next --agent example
 ```
+
+`kairo attach` ties the agent to the host session PID and returns the role plus
+the resume package. When that process exits, the daemon removes the attachment;
+an agent with `require_attach = true` becomes `offline`, stops receiving wakes,
+and its cron pulses advance without enqueueing stale events. External events
+remain queued until the next attach. `kairo agent create`, `kairo agent delete`,
+and schedule syncs hot-reload the daemon without a restart.
 
 - Session tokens live in `/var/lib/kairo/sessions` (directory `0700`, files
   `0600`). The directory is already covered by `StateDirectory=kairo` and
@@ -123,6 +148,10 @@ The template uses per-user paths and a Homebrew-aware `PATH`.
 cargo install --path crates/kairo-cli
 # or copy a release binary and adjust ProgramArguments in the plist
 ```
+
+Run `kairo install` as the same user that will open harness sessions. It writes
+the `kairo` skill to `~/.claude/skills/kairo/SKILL.md` and
+`~/.agents/skills/kairo/SKILL.md` and initializes `~/.kairo`.
 
 ### 2. Prepare directories
 
@@ -215,10 +244,12 @@ database. Back up the database before upgrading.
 
 ## Health checks
 
+- `kairo daemon status` proves the daemon is reachable for the current home.
 - `kairo daemon start --once` processes eligible events and exits.
 - `kairo wait --agent <id> --timeout 1s` proves the daemon is reachable from a
   session: it returns `NO_EVENTS` when the queue is idle, and claims an event if
   one is ready.
 - `kairo runs tail --limit 20` shows recent executions.
 - `kairo cost report --days 1` shows daily usage.
-- `kairo agent list` shows paused agents and pending work.
+- `kairo agent list` shows `online`, `offline`, `active`, and `paused` agents
+  with pending work and the last run.

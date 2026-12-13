@@ -122,6 +122,26 @@ CREATE TABLE IF NOT EXISTS agent_overrides (
     mode        TEXT NOT NULL,
     updated_at  INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS session_attachments (
+    agent_id      TEXT PRIMARY KEY,
+    session_pid   INTEGER,
+    wake_cmd      TEXT,
+    attached_at   INTEGER NOT NULL,
+    last_seen_at  INTEGER NOT NULL
+);
+"#;
+
+const MIGRATION_VERSION_V2: i64 = 2;
+
+const SCHEMA_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS session_attachments (
+    agent_id      TEXT PRIMARY KEY,
+    session_pid   INTEGER,
+    wake_cmd      TEXT,
+    attached_at   INTEGER NOT NULL,
+    last_seen_at  INTEGER NOT NULL
+);
 "#;
 
 pub fn configure_pragmas(conn: &Connection) -> Result<(), DbError> {
@@ -179,6 +199,10 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
     )?;
 
     apply_migration(&tx, MIGRATION_VERSION_V1, SCHEMA_V1)?;
+    // Keep legacy databases that already recorded version 2 from another
+    // schema shape compatible with the session-attachments table.
+    tx.execute_batch(SCHEMA_V2)?;
+    apply_migration(&tx, MIGRATION_VERSION_V2, SCHEMA_V2)?;
 
     tx.commit()?;
     Ok(())

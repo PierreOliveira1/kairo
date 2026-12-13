@@ -7,9 +7,10 @@ pub mod ids;
 pub mod time;
 
 pub use config::{
-    load_agent, load_all_agents, load_global_config, AgentConfig, AgentIdentityConfig,
-    AgentScheduleConfig, BudgetConfig, DaemonConfig, GlobalConfig, HooksConfig, KairoPaths,
-    LlmConfig, SessionConfig, SessionDelivery, TriageConfig, MAX_SESSION_LEASE_SECS,
+    is_valid_agent_id, load_agent, load_all_agents, load_global_config, AgentConfig,
+    AgentIdentityConfig, AgentScheduleConfig, BudgetConfig, DaemonConfig, GlobalConfig,
+    HooksConfig, KairoPaths, LlmConfig, SessionConfig, SessionDelivery, TriageConfig,
+    MAX_SESSION_LEASE_SECS,
 };
 pub use domain::{
     now_epoch_ms, AgentMode, EntityLock, EventRecord, EventStatus, MemoryKind, MemoryRecord,

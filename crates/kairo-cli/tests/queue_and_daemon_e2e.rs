@@ -183,18 +183,18 @@ async fn emit_dedup_and_agent_admin_round_trip() {
     assert!(second.contains("status=deduplicated"), "output: {second}");
 
     let list = assert_success(run_kairo(paths.home(), &["agent", "list"]).await);
-    assert!(list.contains("ID  MODE  PENDING  WORKSPACE"));
+    assert!(list.contains("ID  STATUS  PENDING  LAST_RUN  ROLE"));
     assert!(list.contains("example  active  1"), "output: {list}");
 
     let pause = assert_success(run_kairo(paths.home(), &["agent", "pause", "example"]).await);
     assert!(pause.contains("mode=paused"));
     let list = assert_success(run_kairo(paths.home(), &["agent", "list"]).await);
-    assert!(list.contains("example  paused"), "output: {list}");
+    assert!(list.contains("example  paused  1"), "output: {list}");
 
     let resume = assert_success(run_kairo(paths.home(), &["agent", "resume", "example"]).await);
     assert!(resume.contains("mode=active"));
     let list = assert_success(run_kairo(paths.home(), &["agent", "list"]).await);
-    assert!(list.contains("example  active"), "output: {list}");
+    assert!(list.contains("example  active  1"), "output: {list}");
 
     let unknown = run_kairo(
         paths.home(),

@@ -27,10 +27,14 @@ If `KAIRO_RUN_TOKEN` is present in the environment (including an empty value),
 the following commands fail with the admin-gate error and exit code 1:
 
 - `init`
+- `install`
 - `daemon`
 - `emit`
 - `hygiene`
 - `cost`
+- `agent create`
+- `agent role`
+- `agent delete`
 - `agent pause`
 - `agent resume`
 
@@ -47,18 +51,47 @@ overwritten. A newly created home directory receives mode `0700`.
 
 Output: `initialized home=<path>`
 
-### `kairo daemon start [--once]`
+### `kairo install`
+
+```
+kairo install [--client claude|agents|all] [--dir <PATH>]
+```
+
+Installs the conversational `kairo` skill and initializes the Kairo home
+idempotently. `--client` defaults to `all` and selects the target:
+
+- `claude`: `~/.claude/skills/kairo/SKILL.md`
+- `agents`: `~/.agents/skills/kairo/SKILL.md`
+- `all` (default): both locations
+
+`--dir <PATH>` overrides `--client` and installs directly to
+`<PATH>/kairo/SKILL.md`. Running the command again is safe and keeps the home
+idempotent.
+
+### `kairo daemon start [--once] [--background]`
 
 Starts the daemon loop. `--once` processes one drain of all currently eligible
-events and exits.
+events and exits. `--background` spawns a detached daemon logging to
+`<home>/daemon.log` and waits up to 5 seconds for `Ping` readiness before
+returning.
 
-- Without `--once`, prints `daemon started home=<path>`, runs until `SIGINT` or
-  `SIGTERM`, then prints `daemon stopped`.
+- Without `--once` or `--background`, prints `daemon started home=<path>`, runs
+  until `SIGINT` or `SIGTERM`, then prints `daemon stopped`.
 - With `--once`, prints `processed=<N>`.
 
 The daemon loads `config.toml` and all agents, opens the database, binds the IPC
 socket, and syncs declarative schedules. It fails when configuration is invalid
 or when another live daemon owns the socket.
+
+### `kairo daemon status`
+
+Reports whether the daemon is running for the current home and socket. It reads
+the live IPC socket and does not start a new daemon.
+
+### `kairo daemon stop`
+
+Sends `Shutdown` over IPC and waits for a graceful stop. It is blocked while
+`KAIRO_RUN_TOKEN` is present in the environment.
 
 ### `kairo emit`
 
@@ -222,16 +255,86 @@ the command prints `run_id=<id> status=<status> more_events=<n>`. A positive
 
 The summary is whitespace-normalized and limited to 300 characters.
 
-### `kairo agent`
+### `kairo agent create`
+
+```
+kairo agent create <ID> [--role <TEXT> | --role-file <PATH>]
+                        [--pulse <CRON>] [--pulse-reason <TEXT>]
+                        [--delivery pull|wake] [--wake-cmd <CMD>]
+                        [--always-on]
+```
+
+Creates `agents/<ID>/agent.toml`, `workspaces/<ID>/`, and optionally
+`agents/<ID>/ROLE.md`, then sends `ReloadAgents` so the daemon picks the agent
+up without a restart.
+
+- `--role` or `--role-file` writes `ROLE.md`.
+- `--pulse` adds a declarative `[[schedules]]` entry with `cron = <CRON>`;
+  `--pulse-reason` sets its reason.
+- `--delivery` defaults to `pull`; use `--wake-cmd` with `wake`.
+- `require_attach` is written as `true`, so the agent waits for `kairo attach`.
+  `--always-on` writes `false` instead.
+
+### `kairo agent role`
+
+```
+kairo agent role <ID> [--set <TEXT> | --file <PATH> | --stdin]
+```
+
+With no update flag, prints `agents/<ID>/ROLE.md`. With one of `--set`, `--file`,
+or `--stdin`, replaces it. The role is injected as `# Role` in the run prompt and
+returned whole by `kairo attach`.
+
+### `kairo agent delete`
+
+`kairo agent delete <ID>` removes the agent, detaches any live session, sends
+`ReloadAgents`, and disables the agent's orphan `cfg:*` schedules.
+
+### `kairo agent list|pause|resume`
 
 | Command | Behavior |
 | --- | --- |
-| `kairo agent list` | Lists configured agents with effective mode, pending event count, and workspace |
+| `kairo agent list` | Lists configured agents with status, pending count, last run, and role summary |
 | `kairo agent pause <ID>` | Persists mode `paused` for the agent |
 | `kairo agent resume <ID>` | Persists mode `active` for the agent |
 
-`agent list` output starts with `ID  MODE  PENDING  WORKSPACE`, or `no agents`.
+`agent list` columns are `ID  STATUS  PENDING  LAST_RUN  ROLE`, or `no agents`.
+`STATUS` is one of:
+
+- `online`: a live session is attached;
+- `offline`: `require_attach = true` and no session is attached;
+- `active`: an always-on agent without a live attachment;
+- `paused`: the agent mode is `paused`.
+
 The other commands output `agent=<id> mode=<mode>`.
+
+### `kairo attach`
+
+```
+kairo attach <ID> [--pid <PID>] [--wake-cmd <CMD>] [--json]
+```
+
+Registers a live session for the agent in `session_attachments`, tied to the
+host session PID. The PID is detected automatically by walking up past `sh -c`
+and `bash -c` subshells; `--pid` overrides the detection. `--wake-cmd` overrides
+the agent's wake command for this attachment.
+
+The command returns the resume package:
+
+- `ROLE.md`;
+- the last 5 runs;
+- the 10 most recent memories;
+- active schedules;
+- pending events.
+
+With `--json`, the package is printed as a JSON object. When the host PID exits,
+the daemon removes the attachment automatically and the agent goes `offline`.
+
+### `kairo detach`
+
+`kairo detach <ID>` removes the live attachment explicitly. An agent with
+`require_attach = true` then goes `offline`; wakes are suppressed and its cron
+pulses are skipped.
 
 ### `kairo runs tail`
 

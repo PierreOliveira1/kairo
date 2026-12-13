@@ -75,6 +75,22 @@ impl KairoPaths {
     pub fn session_token_file(&self, agent_id: &str) -> PathBuf {
         self.sessions_dir().join(format!("{agent_id}.token"))
     }
+
+    pub fn agent_dir(&self, agent_id: &str) -> PathBuf {
+        self.agents_dir().join(agent_id)
+    }
+
+    pub fn agent_config_file(&self, agent_id: &str) -> PathBuf {
+        self.agent_dir(agent_id).join("agent.toml")
+    }
+
+    pub fn agent_role_file(&self, agent_id: &str) -> PathBuf {
+        self.agent_dir(agent_id).join("ROLE.md")
+    }
+
+    pub fn daemon_log_file(&self) -> PathBuf {
+        self.home.join("daemon.log")
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -200,6 +216,8 @@ pub struct SessionConfig {
     pub wake_cmd: Option<String>,
     pub wake_cooldown_secs: u64,
     pub lease_secs: u64,
+    #[serde(default)]
+    pub require_attach: bool,
 }
 
 impl Default for SessionConfig {
@@ -209,6 +227,7 @@ impl Default for SessionConfig {
             wake_cmd: None,
             wake_cooldown_secs: 10,
             lease_secs: 300,
+            require_attach: false,
         }
     }
 }
@@ -361,14 +380,15 @@ pub fn load_all_agents(agents_dir: &Path) -> Result<Vec<AgentConfig>, CoreError>
     Ok(agents)
 }
 
-fn validate_agent_id(id: &str, source: &Path) -> Result<(), CoreError> {
-    let valid = !id.is_empty()
-        && id.len() <= 64
+pub fn is_valid_agent_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
         && id
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
 
-    if !valid {
+fn validate_agent_id(id: &str, source: &Path) -> Result<(), CoreError> {
+    if !is_valid_agent_id(id) {
         return Err(CoreError::InvalidConfig(format!(
             "invalid agent.id '{}' in {} (use 1..=64 characters A-Za-z0-9_-)",
             id,
@@ -537,6 +557,32 @@ mod tests {
             paths.session_token_file("agent-a"),
             PathBuf::from("/tmp/kairo-home/sessions/agent-a.token")
         );
+        assert_eq!(
+            paths.agent_dir("agent-a"),
+            PathBuf::from("/tmp/kairo-home/agents/agent-a")
+        );
+        assert_eq!(
+            paths.agent_config_file("agent-a"),
+            PathBuf::from("/tmp/kairo-home/agents/agent-a/agent.toml")
+        );
+        assert_eq!(
+            paths.agent_role_file("agent-a"),
+            PathBuf::from("/tmp/kairo-home/agents/agent-a/ROLE.md")
+        );
+        assert_eq!(
+            paths.daemon_log_file(),
+            PathBuf::from("/tmp/kairo-home/daemon.log")
+        );
+    }
+
+    #[test]
+    fn agent_ids_follow_the_shared_validation_rule() {
+        for valid in ["a", "agent-a", "Agent_1", "a".repeat(64).as_str()] {
+            assert!(is_valid_agent_id(valid), "{valid} should be valid");
+        }
+        for invalid in ["", "a b", "a/b", "a:b", "a.b", "a".repeat(65).as_str()] {
+            assert!(!is_valid_agent_id(invalid), "{invalid} should be invalid");
+        }
     }
 
     #[test]
@@ -728,6 +774,7 @@ max_wakeups_chain = 5
         assert_eq!(config.session.delivery, SessionDelivery::Pull);
         assert_eq!(config.session.wake_cooldown_secs, 10);
         assert_eq!(config.session.lease_secs, 300);
+        assert!(!config.session.require_attach);
         assert_eq!(config.budget.max_usd_per_day, 20.0);
         assert_eq!(config.budget.max_wakeups_chain, 5);
         assert_eq!(config.budget.cooldown_secs, 0);
@@ -754,6 +801,7 @@ delivery = "wake"
 wake_cmd = "/usr/local/bin/wake"
 wake_cooldown_secs = 5
 lease_secs = 60
+require_attach = true
 
 [budget]
 max_usd_per_day = 2.5
@@ -789,6 +837,7 @@ on_digest_ready = "https://ops.example.com/digest"
         );
         assert_eq!(config.session.wake_cooldown_secs, 5);
         assert_eq!(config.session.lease_secs, 60);
+        assert!(config.session.require_attach);
         assert_eq!(config.budget.max_usd_per_day, 2.5);
         assert_eq!(config.budget.max_wakeups_chain, 4);
         assert_eq!(config.budget.cooldown_secs, 30);

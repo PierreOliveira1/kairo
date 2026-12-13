@@ -345,7 +345,14 @@ async fn pull_round_trip_uses_private_token_and_more_events() {
     assert!(finish.contains("more_events=1"), "output: {finish}");
     assert!(!token_path.exists());
 
-    let next = assert_success(run_kairo(paths.home(), &["next", "--agent", "example"], &[]).await);
+    let next = assert_success(
+        run_kairo(
+            paths.home(),
+            &["wait", "--agent", "example", "--timeout", "5s"],
+            &[],
+        )
+        .await,
+    );
     assert!(next.contains("run_id="), "output: {next}");
     assert_success(
         run_kairo(
@@ -531,7 +538,15 @@ async fn wake_metadata_is_safe_and_cooldown_suppresses_the_next_wake() {
         )
         .await,
     );
-    wait_for(|| wake_log.exists(), "first wake").await;
+    wait_for(
+        || {
+            fs::read_to_string(&wake_log)
+                .map(|contents| contents.contains("\"event\":\"wake\""))
+                .unwrap_or(false)
+        },
+        "first wake payload",
+    )
+    .await;
     let contents = fs::read_to_string(&wake_log).expect("read wake log");
     assert!(contents.contains("agent-wake|evt_"), "log: {contents}");
     assert!(contents.contains("|lead:9|1"), "log: {contents}");
@@ -775,7 +790,14 @@ async fn untrusted_boundary_is_escaped_and_run_tokens_block_agent_commands() {
         )
         .await,
     );
-    let next = assert_success(run_kairo(paths.home(), &["next", "--agent", "example"], &[]).await);
+    let next = assert_success(
+        run_kairo(
+            paths.home(),
+            &["wait", "--agent", "example", "--timeout", "5s"],
+            &[],
+        )
+        .await,
+    );
     assert!(
         next.contains("event_type: message # injected"),
         "output: {next}"

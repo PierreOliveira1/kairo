@@ -20,9 +20,9 @@ calls an optional model for cheap triage and memory hygiene.
 - Four-crate workspace: `kairo-core`, `kairo-db`, `kairo-ipc`, and `kairo-cli`.
 - SQLite storage with WAL, FTS5, foreign keys, `busy_timeout`, and a dedicated
   single-writer actor over a bounded `mpsc` channel.
-- Schema with six tables: `events` (with the `triaged` flag and ready index),
+- Schema with seven tables: `events` (with the `triaged` flag and ready index),
   `entity_locks`, `runs`, `memories` (plus the `memories_fts` index and its
-  triggers), `schedules`, and `agent_overrides`.
+  triggers), `schedules`, `agent_overrides`, and `session_attachments`.
 - Declarative `config.toml` and `agent.toml` loading with strict validation.
 - Cron and duration helpers with 5/6/7-field UTC expressions and Unix OR
   semantics for restricted day-of-month/day-of-week fields.
@@ -68,11 +68,43 @@ calls an optional model for cheap triage and memory hygiene.
 - Lifecycle hooks for escalation, budget exhaustion, run failure, and digest
   readiness, over HTTP POST or operator shell commands.
 
+#### Conversational onboarding and live presence (F9)
+
+- `kairo install [--client claude|agents|all] [--dir <PATH>]` installs the
+  conversational skill in `~/.claude/skills/kairo/SKILL.md` and
+  `~/.agents/skills/kairo/SKILL.md`, and initializes the home idempotently.
+- `kairo daemon start --background`, `kairo daemon status`, and
+  `kairo daemon stop`; stop sends `Shutdown` over IPC and is blocked while
+  `KAIRO_RUN_TOKEN` is present.
+- `kairo agent create` writes `agent.toml`, the workspace, and an optional
+  `ROLE.md`, with `require_attach = true` by default and `--always-on` to opt
+  out. It sends `ReloadAgents` so the daemon picks the agent up without a
+  restart.
+- `kairo agent role` shows or replaces `agents/<id>/ROLE.md`. The role is
+  injected as `# Role` in the prompt and returned by `kairo attach`.
+- `kairo agent delete` removes the agent, detaches presence, sends
+  `ReloadAgents`, and disables orphan `cfg:*` schedules.
+- `kairo agent list` reports `ID STATUS PENDING LAST_RUN ROLE`, with status
+  `online`, `offline`, `active`, or `paused`.
+- `kairo attach` registers a live session PID in `session_attachments` and
+  returns `ROLE.md`, the last 5 runs, the top 10 recent memories, active
+  schedules, and pending events. `kairo detach` removes the attachment.
+- When the host PID exits, the daemon removes the attachment automatically. An
+  agent with `require_attach = true` becomes `offline`: wakes are suppressed,
+  cron pulses advance without enqueueing events, and external events stay queued
+  until the next attach. An always-on agent remains `active`.
+- `session.require_attach` defaults to `false` in hand-written files and `true`
+  for agents created by `kairo agent create`.
+- Hot reload: `ReloadAgents` reloads `agents/*/agent.toml` and resyncs
+  `[[schedules]]` without restarting the daemon.
+
 #### CLI
 
-- Commands: `init`, `daemon start [--once]`, `emit`, `next`, `wait`,
-  `mem query|put`, `schedule add|cancel|list`, `run heartbeat|finish`,
-  `agent list|pause|resume`, `runs tail`, `hygiene run`, and `cost report`.
+- Commands: `init`, `install`, `daemon start [--once] [--background]`,
+  `daemon status`, `daemon stop`, `emit`, `next`, `wait`, `mem query|put`,
+  `schedule add|cancel|list`, `run heartbeat|finish`,
+  `agent create|role|delete|list|pause|resume`, `attach`, `detach`,
+  `runs tail`, `hygiene run`, and `cost report`.
 - `kairo agent pause|resume` persists an agent mode override in SQLite.
 - `kairo runs tail` and `kairo cost report` expose tokens, cost, and stage
   totals.

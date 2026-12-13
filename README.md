@@ -12,20 +12,67 @@ Codex, Antigravity, Maestri, tmux, or any other live terminal, and calls
 calls an optional model for cheap triage and memory hygiene. Everything else is
 queue, lease, schedule, budget, and memory correctness.
 
+## Quickstart
+
+1. Install the binary and the conversational skill:
+
+   ```bash
+   cargo install --path crates/kairo-cli
+   kairo install
+   ```
+
+   `kairo install` initializes `~/.kairo` idempotently and writes the `kairo`
+   skill to `~/.claude/skills/kairo/SKILL.md` and
+   `~/.agents/skills/kairo/SKILL.md`. Use `--client claude` or
+   `--client agents` for one harness, and `--dir` to change the target root.
+
+2. Open Claude Code, OpenCode, Codex, or another harness and say:
+
+   > Create a Kairo agent and attach it to you.
+
+   The skill drives `kairo agent create`, writes a `ROLE.md`, and runs
+   `kairo attach`. The agent starts with its role, recent runs, memories,
+   schedules, and pending events already loaded.
+
+3. Close the session. The agent goes `offline`: the daemon stops waking it,
+   skips its cron pulses without accumulating stale events, and keeps external
+   events queued.
+
+4. Come back later, list the agents, and attach again:
+
+   ```bash
+   kairo agent list
+   kairo attach <id>
+   ```
+
+   `kairo attach` returns the role and the full resume package, so the agent
+   continues exactly where it stopped. No TOML editing and no daemon restart.
+
 ## How it works
 
-1. `kairo emit` or a declarative schedule enqueues an event.
-2. The daemon triages the event and marks it ready for the agent.
-3. The live session claims it with `kairo next` or `kairo wait`.
-4. The session does the work with its own tools and reports back with
+1. `kairo attach <id>` registers a live session and returns the role plus the
+   resume package.
+2. `kairo emit` or a declarative schedule enqueues an event.
+3. The daemon triages the event and marks it ready for the agent.
+4. The live session claims it with `kairo next` or `kairo wait`.
+5. The session does the work with its own tools and reports back with
    `kairo run finish`.
-5. The daemon keeps the queue, lease, budget, and memory state durable.
+6. The daemon keeps the queue, lease, budget, and memory state durable.
 
 The queue, leases, schedules, and memories live in one SQLite database owned by
 a single daemon. Sessions never write SQLite directly.
 
 ## Features
 
+- **Conversational onboarding:** `kairo install` writes the skill, then
+  `kairo agent create`, `kairo agent role`, and `kairo attach` build and resume
+  an agent from inside the harness.
+- **Live presence:** an attachment is tied to the host session PID. Closing the
+  session puts the agent `offline`; `kairo attach` restores its role, recent
+  runs, memories, schedules, and pending events.
+- **Hot reload:** `kairo agent create` and `kairo agent delete` send
+  `ReloadAgents`, so the daemon picks up new agents and schedules without a
+  restart.
 - **Session-First:** any live session pulls work with `kairo next` or blocks
   with `kairo wait`. Idle sessions cost zero tokens.
 - **Push wake:** `delivery = "wake"` lets the daemon nudge a cold session with a
@@ -68,7 +115,7 @@ schema, IPC protocol, and lease semantics.
 - No system SQLite is required: SQLite is compiled in through the bundled
   `rusqlite` feature.
 
-## Quickstart
+## Manual walkthrough
 
 ```bash
 cargo install --path crates/kairo-cli   # installs `kairo` into ~/.cargo/bin
@@ -196,12 +243,19 @@ preserved. The agent cannot cancel a `cfg:*` pulse with
 
 ## Configuration
 
-Kairo reads two TOML sources besides the agent files:
+Configuration lives in the Kairo home:
 
 - `config.toml` for daemon behavior and the optional model used by triage and
   memory hygiene.
 - `agents/<id>/agent.toml` for identity, session delivery, budgets, triage,
   schedules, and hooks.
+- `agents/<id>/ROLE.md` for the agent's role text, injected as `# Role` and
+  returned by `kairo attach`.
+
+`kairo agent create` writes all three pieces (agent, workspace, and optional
+role). `kairo agent role` shows or updates the role. `session.require_attach`
+decides whether the agent waits for a live attachment; `kairo agent create`
+defaults it to `true` and `--always-on` sets it to `false`.
 
 Kairo never stores model keys. `[llm].api_key_env` names an environment
 variable that the daemon reads from its own environment; the name must not start
@@ -210,15 +264,36 @@ with `KAIRO_`.
 See [docs/configuration.md](docs/configuration.md) for every key, default, and
 validation rule.
 
-## Agent modes
+## Agent status and modes
 
-| Mode | Effect |
+`kairo agent list` shows one status per agent: `online`, `offline`, `active`, or
+`paused`.
+
+| Status | Meaning |
 | --- | --- |
-| `active` (default) | The daemon enqueues and releases work; sessions can claim it |
-| `paused` | Nothing is released; events stay queued |
+| `online` | A live session is attached with `kairo attach`. |
+| `offline` | `require_attach = true` and no live session is attached. Wakes are suppressed and cron pulses are skipped. |
+| `active` | Always-on agent (`require_attach = false`) without a live attachment. |
+| `paused` | Mode `paused`; no work is released. |
 
-Switch with `kairo agent pause <id>` and `kairo agent resume <id>`. The override
-is persisted in SQLite.
+`kairo agent pause <id>` and `kairo agent resume <id>` persist the mode override
+in SQLite.
+
+### Presence and resume
+
+`kairo attach <id>` binds the agent to the host session PID (detected
+automatically, or passed with `--pid`). It returns a complete resume package:
+
+- `ROLE.md`;
+- the last 5 runs;
+- the 10 most recent memories;
+- active schedules;
+- pending events.
+
+`kairo detach <id>` removes the attachment explicitly. If the host process
+exits, the daemon detects it with a liveness check and detaches automatically.
+While the agent is offline, external `kairo emit` events stay queued and cron
+pulses advance `next_run_at` without enqueueing stale events.
 
 ## Security model
 
@@ -236,6 +311,9 @@ memory correctness for a live session; it does not try to be the harness.
   `<home>/sessions/<agent>.token` (`0600`, directory `0700`). Loose permissions
   and symlinks are rejected; the token is never printed by `next` or `wait`.
   An explicit `KAIRO_RUN_TOKEN` always wins and blocks admin commands.
+- **Live presence.** `kairo attach` records the host PID; when the session dies,
+  the daemon removes the attachment. Agents with `require_attach = true` then
+  stop wakes and cron pulses.
 - **Workspace containment.** A workspace cannot contain `..`, be the Kairo home
   or an ancestor of it, or overlap `<home>/sessions` or `<home>/agents`.
 - **Operator shell commands.** `session.wake_cmd`, hook shell targets, and
@@ -272,6 +350,9 @@ Read the full threat model and honest limits in
 - Sessions need no extra service: the daemon serves `kairo next`,
   `kairo wait`, and memory/schedule calls over the same Unix socket. Session
   tokens live in `<home>/sessions/` (mode `0700`, files `0600`).
+- For a workstation, `kairo install` followed by
+  `kairo daemon start --background` gives a local daemon; `kairo daemon status`
+  and `kairo daemon stop` manage it. Use systemd or launchd for production.
 
 See [docs/deployment.md](docs/deployment.md) for production setup, backups, and
 log collection.

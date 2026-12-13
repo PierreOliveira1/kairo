@@ -14,6 +14,7 @@ use kairo_core::{
 };
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, Value as SqlValue, ValueRef};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::DbError;
@@ -94,6 +95,15 @@ pub struct ConfigScheduleSync {
     pub event_type: String,
     pub payload_json: String,
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAttachment {
+    pub agent_id: String,
+    pub session_pid: Option<i64>,
+    pub wake_cmd: Option<String>,
+    pub attached_at: i64,
+    pub last_seen_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -489,6 +499,21 @@ impl DbHandle {
         .await
     }
 
+    pub async fn list_recent_memories_for_agent(
+        &self,
+        agent_id: String,
+        limit: usize,
+        now_ms: i64,
+    ) -> Result<Vec<MemoryRecord>, DbError> {
+        self.request(|reply| DbCommand::ListRecentMemoriesForAgent {
+            agent_id,
+            limit,
+            now_ms,
+            reply,
+        })
+        .await
+    }
+
     pub async fn archive_expired_memories(&self, now_ms: i64) -> Result<u64, DbError> {
         self.request(|reply| DbCommand::ArchiveExpiredMemories { now_ms, reply })
             .await
@@ -503,6 +528,42 @@ impl DbHandle {
         self.request(|reply| DbCommand::ArchiveMemoriesByIds {
             agent_id,
             ids,
+            now_ms,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn attach_session(&self, attachment: SessionAttachment) -> Result<(), DbError> {
+        self.request(|reply| DbCommand::AttachSession { attachment, reply })
+            .await
+    }
+
+    pub async fn detach_session(&self, agent_id: String) -> Result<bool, DbError> {
+        self.request(|reply| DbCommand::DetachSession { agent_id, reply })
+            .await
+    }
+
+    pub async fn get_session_attachment(
+        &self,
+        agent_id: String,
+    ) -> Result<Option<SessionAttachment>, DbError> {
+        self.request(|reply| DbCommand::GetSessionAttachment { agent_id, reply })
+            .await
+    }
+
+    pub async fn list_session_attachments(&self) -> Result<Vec<SessionAttachment>, DbError> {
+        self.request(|reply| DbCommand::ListSessionAttachments { reply })
+            .await
+    }
+
+    pub async fn touch_session_attachment(
+        &self,
+        agent_id: String,
+        now_ms: i64,
+    ) -> Result<bool, DbError> {
+        self.request(|reply| DbCommand::TouchSessionAttachment {
+            agent_id,
             now_ms,
             reply,
         })
@@ -566,8 +627,21 @@ impl DbHandle {
     }
 
     pub async fn fire_due_schedules(&self, now_ms: i64) -> Result<usize, DbError> {
-        self.request(|reply| DbCommand::FireDueSchedules { now_ms, reply })
+        self.fire_due_schedules_with_skip(now_ms, HashSet::new())
             .await
+    }
+
+    pub async fn fire_due_schedules_with_skip(
+        &self,
+        now_ms: i64,
+        skip_agents: HashSet<String>,
+    ) -> Result<usize, DbError> {
+        self.request(|reply| DbCommand::FireDueSchedules {
+            now_ms,
+            skip_agents,
+            reply,
+        })
+        .await
     }
 
     pub async fn get_run(&self, id: String) -> Result<Option<RunRecord>, DbError> {
@@ -724,6 +798,12 @@ enum DbCommand {
         limit: usize,
         reply: oneshot::Sender<Result<Vec<MemoryRecord>, DbError>>,
     },
+    ListRecentMemoriesForAgent {
+        agent_id: String,
+        limit: usize,
+        now_ms: i64,
+        reply: oneshot::Sender<Result<Vec<MemoryRecord>, DbError>>,
+    },
     ArchiveExpiredMemories {
         now_ms: i64,
         reply: oneshot::Sender<Result<u64, DbError>>,
@@ -733,6 +813,26 @@ enum DbCommand {
         ids: Vec<String>,
         now_ms: i64,
         reply: oneshot::Sender<Result<u64, DbError>>,
+    },
+    AttachSession {
+        attachment: SessionAttachment,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    DetachSession {
+        agent_id: String,
+        reply: oneshot::Sender<Result<bool, DbError>>,
+    },
+    GetSessionAttachment {
+        agent_id: String,
+        reply: oneshot::Sender<Result<Option<SessionAttachment>, DbError>>,
+    },
+    ListSessionAttachments {
+        reply: oneshot::Sender<Result<Vec<SessionAttachment>, DbError>>,
+    },
+    TouchSessionAttachment {
+        agent_id: String,
+        now_ms: i64,
+        reply: oneshot::Sender<Result<bool, DbError>>,
     },
     AddSchedule {
         schedule: NewSchedule,
@@ -759,6 +859,7 @@ enum DbCommand {
     },
     FireDueSchedules {
         now_ms: i64,
+        skip_agents: HashSet<String>,
         reply: oneshot::Sender<Result<usize, DbError>>,
     },
     GetRun {
@@ -1008,6 +1109,16 @@ fn writer_loop(mut connection: Connection, mut rx: mpsc::Receiver<DbCommand>) {
                     list_recent_memories_all_entities_sync(&connection, &agent_id, since_ms, limit);
                 let _ = reply.send(result);
             }
+            DbCommand::ListRecentMemoriesForAgent {
+                agent_id,
+                limit,
+                now_ms,
+                reply,
+            } => {
+                let result =
+                    list_recent_memories_for_agent_sync(&connection, &agent_id, limit, now_ms);
+                let _ = reply.send(result);
+            }
             DbCommand::ArchiveExpiredMemories { now_ms, reply } => {
                 let result = archive_expired_memories_sync(&connection, now_ms);
                 let _ = reply.send(result);
@@ -1020,6 +1131,29 @@ fn writer_loop(mut connection: Connection, mut rx: mpsc::Receiver<DbCommand>) {
             } => {
                 let result = archive_memories_by_ids_sync(&connection, &agent_id, &ids, now_ms);
                 let _ = reply.send(result);
+            }
+            DbCommand::AttachSession { attachment, reply } => {
+                let _ = reply.send(attach_session_sync(&connection, &attachment));
+            }
+            DbCommand::DetachSession { agent_id, reply } => {
+                let _ = reply.send(detach_session_sync(&connection, &agent_id));
+            }
+            DbCommand::GetSessionAttachment { agent_id, reply } => {
+                let _ = reply.send(get_session_attachment_sync(&connection, &agent_id));
+            }
+            DbCommand::ListSessionAttachments { reply } => {
+                let _ = reply.send(list_session_attachments_sync(&connection));
+            }
+            DbCommand::TouchSessionAttachment {
+                agent_id,
+                now_ms,
+                reply,
+            } => {
+                let _ = reply.send(touch_session_attachment_sync(
+                    &connection,
+                    &agent_id,
+                    now_ms,
+                ));
             }
             DbCommand::AddSchedule { schedule, reply } => {
                 let _ = reply.send(add_schedule_sync(&connection, &schedule));
@@ -1055,8 +1189,12 @@ fn writer_loop(mut connection: Connection, mut rx: mpsc::Receiver<DbCommand>) {
                 let result = list_schedules_sync(&connection, agent_id.as_deref(), only_enabled);
                 let _ = reply.send(result);
             }
-            DbCommand::FireDueSchedules { now_ms, reply } => {
-                let result = fire_due_schedules_sync(&mut connection, now_ms);
+            DbCommand::FireDueSchedules {
+                now_ms,
+                skip_agents,
+                reply,
+            } => {
+                let result = fire_due_schedules_sync(&mut connection, now_ms, &skip_agents);
                 let _ = reply.send(result);
             }
             DbCommand::GetRun { id, reply } => {
@@ -1965,6 +2103,31 @@ fn list_recent_memories_all_entities_sync(
     Ok(memories)
 }
 
+fn list_recent_memories_for_agent_sync(
+    connection: &Connection,
+    agent_id: &str,
+    limit: usize,
+    now_ms: i64,
+) -> Result<Vec<MemoryRecord>, DbError> {
+    let limit = sql_limit(limit)?;
+    let mut statement = connection.prepare(&format!(
+        "SELECT {MEMORY_COLUMNS}
+         FROM memories
+         WHERE agent_id = ?1
+           AND archived = 0
+           AND (expires_at IS NULL OR expires_at > ?2)
+         ORDER BY updated_at DESC, id DESC
+         LIMIT ?3"
+    ))?;
+    let rows = statement.query_map(params![agent_id, now_ms, limit], memory_from_row)?;
+
+    let mut memories = Vec::new();
+    for row in rows {
+        memories.push(row?);
+    }
+    Ok(memories)
+}
+
 fn archive_expired_memories_sync(connection: &Connection, now_ms: i64) -> Result<u64, DbError> {
     let archived = connection.execute(
         "UPDATE memories
@@ -2014,6 +2177,88 @@ fn sanitize_fts_query(query: &str) -> String {
         .map(|term| format!("\"{term}\""))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn attach_session_sync(
+    connection: &Connection,
+    attachment: &SessionAttachment,
+) -> Result<(), DbError> {
+    connection.execute(
+        "INSERT OR REPLACE INTO session_attachments (
+            agent_id, session_pid, wake_cmd, attached_at, last_seen_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            attachment.agent_id,
+            attachment.session_pid,
+            attachment.wake_cmd,
+            attachment.attached_at,
+            attachment.last_seen_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn detach_session_sync(connection: &Connection, agent_id: &str) -> Result<bool, DbError> {
+    let deleted = connection.execute(
+        "DELETE FROM session_attachments WHERE agent_id = ?1",
+        params![agent_id],
+    )?;
+    Ok(deleted > 0)
+}
+
+fn get_session_attachment_sync(
+    connection: &Connection,
+    agent_id: &str,
+) -> Result<Option<SessionAttachment>, DbError> {
+    connection
+        .query_row(
+            "SELECT agent_id, session_pid, wake_cmd, attached_at, last_seen_at
+             FROM session_attachments
+             WHERE agent_id = ?1",
+            params![agent_id],
+            session_attachment_from_row,
+        )
+        .optional()
+        .map_err(DbError::from)
+}
+
+fn list_session_attachments_sync(
+    connection: &Connection,
+) -> Result<Vec<SessionAttachment>, DbError> {
+    let mut statement = connection.prepare(
+        "SELECT agent_id, session_pid, wake_cmd, attached_at, last_seen_at
+         FROM session_attachments
+         ORDER BY agent_id ASC",
+    )?;
+    let rows = statement.query_map([], session_attachment_from_row)?;
+
+    let mut attachments = Vec::new();
+    for row in rows {
+        attachments.push(row?);
+    }
+    Ok(attachments)
+}
+
+fn touch_session_attachment_sync(
+    connection: &Connection,
+    agent_id: &str,
+    now_ms: i64,
+) -> Result<bool, DbError> {
+    let updated = connection.execute(
+        "UPDATE session_attachments SET last_seen_at = ?2 WHERE agent_id = ?1",
+        params![agent_id, now_ms],
+    )?;
+    Ok(updated > 0)
+}
+
+fn session_attachment_from_row(row: &Row<'_>) -> rusqlite::Result<SessionAttachment> {
+    Ok(SessionAttachment {
+        agent_id: row.get("agent_id")?,
+        session_pid: row.get("session_pid")?,
+        wake_cmd: row.get("wake_cmd")?,
+        attached_at: row.get("attached_at")?,
+        last_seen_at: row.get("last_seen_at")?,
+    })
 }
 
 fn add_schedule_sync(connection: &Connection, schedule: &NewSchedule) -> Result<String, DbError> {
@@ -2191,7 +2436,11 @@ fn list_schedules_sync(
     Ok(schedules)
 }
 
-fn fire_due_schedules_sync(connection: &mut Connection, now_ms: i64) -> Result<usize, DbError> {
+fn fire_due_schedules_sync(
+    connection: &mut Connection,
+    now_ms: i64,
+    skip_agents: &HashSet<String>,
+) -> Result<usize, DbError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     let due = {
@@ -2212,6 +2461,26 @@ fn fire_due_schedules_sync(connection: &mut Connection, now_ms: i64) -> Result<u
 
     let mut fired = 0;
     for schedule in due {
+        if skip_agents.contains(&schedule.agent_id) {
+            if let Some(expr) = schedule.cron_expr.as_deref() {
+                match next_cron_epoch_ms(expr, now_ms) {
+                    Ok(next) => {
+                        tx.execute(
+                            "UPDATE schedules SET next_run_at = ?2 WHERE id = ?1",
+                            params![schedule.id, next],
+                        )?;
+                    }
+                    Err(_) => {
+                        tx.execute(
+                            "UPDATE schedules SET enabled = 0 WHERE id = ?1",
+                            params![schedule.id],
+                        )?;
+                    }
+                }
+            }
+            continue;
+        }
+
         let dedup_key = format!("sch:{}:{}", schedule.id, schedule.next_run_at);
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO events (
@@ -2443,7 +2712,7 @@ mod tests {
                 row.get(0)
             })
             .expect("recorded migrations");
-        assert_eq!(migrations, 1);
+        assert_eq!(migrations, 2);
 
         let triaged_column: i64 = connection
             .query_row(
@@ -2479,13 +2748,13 @@ mod tests {
                 "SELECT COUNT(*) FROM sqlite_master
                  WHERE type = 'table' AND name IN (
                     'events', 'entity_locks', 'runs', 'memories', 'memories_fts',
-                    'schedules', 'agent_overrides', 'schema_migrations'
+                    'schedules', 'agent_overrides', 'session_attachments', 'schema_migrations'
                  )",
                 [],
                 |row| row.get(0),
             )
             .expect("created tables");
-        assert_eq!(tables, 8);
+        assert_eq!(tables, 9);
 
         let removed_tables: i64 = connection
             .query_row(
@@ -3543,6 +3812,224 @@ mod tests {
         let modes = handle.get_agent_modes().await.expect("re-read modes");
         assert_eq!(modes.get("agent-a"), Some(&AgentMode::Active));
         assert_eq!(modes.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn session_attachments_round_trip_touch_and_detach() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, _path) = open_db(&dir).await;
+
+        let first = SessionAttachment {
+            agent_id: "agent-a".to_string(),
+            session_pid: Some(1234),
+            wake_cmd: Some("wake-a".to_string()),
+            attached_at: 1_000,
+            last_seen_at: 1_000,
+        };
+        let second = SessionAttachment {
+            agent_id: "agent-b".to_string(),
+            session_pid: None,
+            wake_cmd: Some("wake-b".to_string()),
+            attached_at: 2_000,
+            last_seen_at: 2_000,
+        };
+
+        handle
+            .attach_session(first.clone())
+            .await
+            .expect("attach first");
+        handle
+            .attach_session(second.clone())
+            .await
+            .expect("attach second");
+
+        assert_eq!(
+            handle
+                .get_session_attachment("agent-a".to_string())
+                .await
+                .expect("get first"),
+            Some(first.clone())
+        );
+        assert_eq!(
+            handle
+                .list_session_attachments()
+                .await
+                .expect("list attachments"),
+            vec![first.clone(), second.clone()]
+        );
+
+        assert!(handle
+            .touch_session_attachment("agent-a".to_string(), 3_000)
+            .await
+            .expect("touch first"));
+        let touched = handle
+            .get_session_attachment("agent-a".to_string())
+            .await
+            .expect("get touched")
+            .expect("attachment exists");
+        assert_eq!(touched.last_seen_at, 3_000);
+        assert!(!handle
+            .touch_session_attachment("agent-missing".to_string(), 3_000)
+            .await
+            .expect("touch missing"));
+
+        let replacement = SessionAttachment {
+            session_pid: Some(9999),
+            last_seen_at: 4_000,
+            ..first.clone()
+        };
+        handle
+            .attach_session(replacement.clone())
+            .await
+            .expect("replace attachment");
+        assert_eq!(
+            handle
+                .get_session_attachment("agent-a".to_string())
+                .await
+                .expect("get replacement"),
+            Some(replacement)
+        );
+
+        assert!(handle
+            .detach_session("agent-a".to_string())
+            .await
+            .expect("detach first"));
+        assert!(!handle
+            .detach_session("agent-a".to_string())
+            .await
+            .expect("detach first again"));
+        assert_eq!(
+            handle
+                .list_session_attachments()
+                .await
+                .expect("list remaining"),
+            vec![second]
+        );
+    }
+
+    #[tokio::test]
+    async fn fire_due_schedules_with_skip_advances_cron_and_keeps_one_shot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, _path) = open_db(&dir).await;
+        let now = 1_000_000;
+        let cron = "*/5 * * * *";
+
+        let skipped_cron = handle
+            .add_schedule(new_schedule("agent-a", Some(cron), now - 1))
+            .await
+            .expect("skipped cron");
+        let skipped_one_shot = handle
+            .add_schedule(new_schedule("agent-a", None, now - 1))
+            .await
+            .expect("skipped one-shot");
+        let active_cron = handle
+            .add_schedule(new_schedule("agent-b", Some(cron), now - 1))
+            .await
+            .expect("active cron");
+
+        let fired = handle
+            .fire_due_schedules_with_skip(now, HashSet::from(["agent-a".to_string()]))
+            .await
+            .expect("fire with skip");
+        assert_eq!(fired, 1);
+        assert_eq!(
+            handle
+                .count_pending_events(Some("agent-a".to_string()))
+                .await
+                .expect("agent-a pending"),
+            0
+        );
+        assert_eq!(
+            handle
+                .count_pending_events(Some("agent-b".to_string()))
+                .await
+                .expect("agent-b pending"),
+            1
+        );
+
+        let agent_a = handle
+            .list_schedules(Some("agent-a".to_string()), false)
+            .await
+            .expect("list agent-a schedules");
+        let stored_cron = schedule_by_id(&agent_a, &skipped_cron);
+        assert!(stored_cron.enabled);
+        assert!(stored_cron.next_run_at > now);
+        let stored_one_shot = schedule_by_id(&agent_a, &skipped_one_shot);
+        assert!(stored_one_shot.enabled);
+        assert_eq!(stored_one_shot.next_run_at, now - 1);
+
+        let agent_b = handle
+            .list_schedules(Some("agent-b".to_string()), false)
+            .await
+            .expect("list agent-b schedules");
+        assert!(schedule_by_id(&agent_b, &active_cron).next_run_at > now);
+
+        assert_eq!(
+            handle
+                .fire_due_schedules(now)
+                .await
+                .expect("fire without skip"),
+            1
+        );
+        let agent_a = handle
+            .list_schedules(Some("agent-a".to_string()), false)
+            .await
+            .expect("list agent-a after fire");
+        assert!(!schedule_by_id(&agent_a, &skipped_one_shot).enabled);
+        assert_eq!(
+            handle
+                .count_pending_events(Some("agent-a".to_string()))
+                .await
+                .expect("agent-a pending after fire"),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn list_recent_memories_for_agent_filters_and_orders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, _path) = open_db(&dir).await;
+        let now = now_epoch_ms();
+
+        let first = handle
+            .put_memory(memory("agent-a", Some("entity-1"), "first"))
+            .await
+            .expect("first memory");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let second = handle
+            .put_memory(memory("agent-a", Some("entity-2"), "second"))
+            .await
+            .expect("second memory");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let mut expired = memory("agent-a", Some("entity-1"), "expired");
+        expired.expires_at = Some(now - 1);
+        handle.put_memory(expired).await.expect("expired memory");
+        let archived = handle
+            .put_memory(memory("agent-a", Some("entity-1"), "archived"))
+            .await
+            .expect("archived memory");
+        handle
+            .archive_memories_by_ids("agent-a".to_string(), vec![archived], now)
+            .await
+            .expect("archive memory");
+        handle
+            .put_memory(memory("agent-b", Some("entity-1"), "foreign"))
+            .await
+            .expect("foreign memory");
+
+        let memories = handle
+            .list_recent_memories_for_agent("agent-a".to_string(), 10, now)
+            .await
+            .expect("list recent memories");
+        let ids: Vec<&str> = memories.iter().map(|memory| memory.id.as_str()).collect();
+        assert_eq!(ids, vec![second.as_str(), first.as_str()]);
+
+        let limited = handle
+            .list_recent_memories_for_agent("agent-a".to_string(), 1, now)
+            .await
+            .expect("list limited memories");
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].id, second);
     }
 
     fn memory(agent_id: &str, entity_id: Option<&str>, content: &str) -> NewMemory {

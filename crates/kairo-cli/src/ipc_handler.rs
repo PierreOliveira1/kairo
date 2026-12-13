@@ -8,11 +8,12 @@ use kairo_core::{
     next_cron_epoch_ms, now_epoch_ms, utc_start_of_day_ms, AgentConfig, AgentMode, EventStatus,
     KairoPaths, RunCompletion, RunStatus,
 };
-use kairo_db::{ClaimedEvent, DbError, DbHandle, NewMemory, NewSchedule};
+use kairo_db::{ClaimedEvent, DbError, DbHandle, NewMemory, NewSchedule, SessionAttachment};
 use kairo_ipc::{IpcFuture, IpcHandler, IpcRequest, IpcResponse, MAX_WAIT_SECS};
 use serde_json::json;
 use tokio::sync::{watch, Notify};
 
+use crate::daemon::{reload_agents_into, SharedAgents};
 use crate::hooks::{dispatch_hook_best_effort, HookEvent};
 use crate::prompt;
 
@@ -159,8 +160,9 @@ struct HandlerContext {
     db: DbHandle,
     registry: ActiveRunRegistry,
     paths: KairoPaths,
-    agents: Arc<HashMap<String, AgentConfig>>,
+    agents: SharedAgents,
     ready_notify: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
@@ -173,10 +175,11 @@ impl DaemonIpcHandler {
         db: DbHandle,
         registry: ActiveRunRegistry,
         paths: KairoPaths,
-        agents: Arc<HashMap<String, AgentConfig>>,
+        agents: SharedAgents,
         ready_notify: Arc<Notify>,
-        shutdown_rx: watch::Receiver<bool>,
+        shutdown_tx: watch::Sender<bool>,
     ) -> Self {
+        let shutdown_rx = shutdown_tx.subscribe();
         Self {
             context: Arc::new(HandlerContext {
                 db,
@@ -184,6 +187,7 @@ impl DaemonIpcHandler {
                 paths,
                 agents,
                 ready_notify,
+                shutdown_tx,
                 shutdown_rx,
             }),
         }
@@ -194,6 +198,33 @@ impl HandlerContext {
     async fn handle_request(&self, req: IpcRequest) -> IpcResponse {
         match req {
             IpcRequest::Ping => IpcResponse::ok(json!({"pong": true})),
+            IpcRequest::ReloadAgents => {
+                match reload_agents_into(&self.paths, &self.db, &self.agents).await {
+                    Ok(count) => IpcResponse::ok(json!({"reloaded": count})),
+                    Err(error) => IpcResponse::err("reload_failed", error.to_string()),
+                }
+            }
+            IpcRequest::Shutdown => {
+                let _ = self.shutdown_tx.send(true);
+                IpcResponse::ok(json!({"stopping": true}))
+            }
+            IpcRequest::AttachSession {
+                agent_id,
+                session_pid,
+                wake_cmd,
+            } => {
+                self.handle_attach_session(agent_id, session_pid, wake_cmd)
+                    .await
+            }
+            IpcRequest::DetachSession { agent_id } => {
+                match self.db.detach_session(agent_id.clone()).await {
+                    Ok(removed) => IpcResponse::ok(json!({
+                        "detached": removed,
+                        "agent_id": agent_id,
+                    })),
+                    Err(error) => db_error(error),
+                }
+            }
             IpcRequest::MemQuery {
                 run_token,
                 query,
@@ -413,13 +444,66 @@ impl HandlerContext {
         }
     }
 
+    async fn handle_attach_session(
+        &self,
+        agent_id: String,
+        session_pid: Option<i64>,
+        wake_cmd: Option<String>,
+    ) -> IpcResponse {
+        let exists = self
+            .agents
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&agent_id);
+        let exists = if exists {
+            true
+        } else {
+            let _ = reload_agents_into(&self.paths, &self.db, &self.agents).await;
+            self.agents
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&agent_id)
+        };
+        if !exists {
+            return IpcResponse::err(
+                "unknown_agent",
+                format!("agent '{agent_id}' is not configured"),
+            );
+        }
+
+        let now_ms = now_epoch_ms();
+        let attachment = SessionAttachment {
+            agent_id: agent_id.clone(),
+            session_pid,
+            wake_cmd: wake_cmd.filter(|cmd| !cmd.trim().is_empty()),
+            attached_at: now_ms,
+            last_seen_at: now_ms,
+        };
+        match self.db.attach_session(attachment).await {
+            Ok(()) => {
+                self.ready_notify.notify_waiters();
+                IpcResponse::ok(json!({
+                    "attached": true,
+                    "agent_id": agent_id,
+                }))
+            }
+            Err(error) => db_error(error),
+        }
+    }
+
     async fn handle_claim_work(
         &self,
         agent_id: String,
         wait_secs: u64,
         previous_token: Option<String>,
     ) -> IpcResponse {
-        let Some(agent) = self.agents.get(&agent_id) else {
+        let agent = self
+            .agents
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&agent_id)
+            .cloned();
+        let Some(agent) = agent else {
             return IpcResponse::err(
                 "unknown_agent",
                 format!("agent '{agent_id}' is not configured"),
@@ -447,13 +531,13 @@ impl HandlerContext {
 
         let session = agent.effective_session();
         let lease_ms = i64::try_from(session.lease_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
-        let require_triaged = triage_enabled(agent);
+        let require_triaged = triage_enabled(&agent);
         let deadline = Instant::now() + Duration::from_secs(wait_secs);
         let mut shutdown_rx = self.shutdown_rx.clone();
 
         loop {
             let now_ms = now_epoch_ms();
-            let mode = match effective_agent_mode(self, agent).await {
+            let mode = match effective_agent_mode(self, &agent).await {
                 Ok(mode) => mode,
                 Err(response) => return response,
             };
@@ -503,7 +587,7 @@ impl HandlerContext {
                     }
 
                     if !was_triaged {
-                        match self.handle_untriaged_claim(agent, &claimed).await {
+                        match self.handle_untriaged_claim(&agent, &claimed).await {
                             Ok(true) => {}
                             Ok(false) => continue,
                             Err(response) => return response,
@@ -527,7 +611,7 @@ impl HandlerContext {
                         }
                     };
                     let prompt =
-                        prompt::build_run_prompt(&self.paths, agent, &claimed.event, &memories);
+                        prompt::build_run_prompt(&self.paths, &agent, &claimed.event, &memories);
                     let run_token = kairo_core::new_run_token();
                     self.registry.register(
                         run_token.clone(),
@@ -543,6 +627,11 @@ impl HandlerContext {
                             leased_until: now_ms.saturating_add(lease_ms),
                         },
                     );
+
+                    let _ = self
+                        .db
+                        .touch_session_attachment(agent_id.clone(), now_ms)
+                        .await;
 
                     return IpcResponse::ok(json!({
                         "claimed": true,
@@ -726,9 +815,14 @@ impl HandlerContext {
 
         self.registry.revoke(&run_token);
 
-        let agent = self.agents.get(&state.agent_id);
+        let agent = self
+            .agents
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&state.agent_id)
+            .cloned();
         if status == RunStatus::Escalated {
-            if let Some(agent) = agent {
+            if let Some(agent) = agent.as_ref() {
                 dispatch_hook_best_effort(
                     agent.hooks.on_escalation.as_deref(),
                     HookEvent::Escalation,
@@ -743,7 +837,7 @@ impl HandlerContext {
             }
         }
 
-        let include_untriaged = agent.is_some_and(|agent| !triage_enabled(agent));
+        let include_untriaged = agent.as_ref().is_some_and(|agent| !triage_enabled(agent));
         let more_events = match self
             .db
             .count_ready_events(state.agent_id.clone(), now_epoch_ms(), include_untriaged)
@@ -1156,14 +1250,14 @@ mod tests {
         let mut session = state();
         session.lock_key = Some("agent-a".to_string());
         registry.register("rt_1".to_string(), session);
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let handler = DaemonIpcHandler::new(
             db,
             registry,
             KairoPaths::from_home(dir.path().join("home")),
-            Arc::new(HashMap::new()),
+            Arc::new(std::sync::RwLock::new(HashMap::new())),
             Arc::new(Notify::new()),
-            shutdown_rx,
+            shutdown_tx,
         );
 
         let response = handler
@@ -1182,14 +1276,14 @@ mod tests {
         let db = DbHandle::open(&dir.path().join("k.db"))
             .await
             .expect("open database");
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let handler = DaemonIpcHandler::new(
             db,
             ActiveRunRegistry::default(),
             KairoPaths::from_home(dir.path().join("home")),
-            Arc::new(HashMap::new()),
+            Arc::new(std::sync::RwLock::new(HashMap::new())),
             Arc::new(Notify::new()),
-            shutdown_rx,
+            shutdown_tx,
         );
 
         let response = handler.handle(IpcRequest::Ping).await;

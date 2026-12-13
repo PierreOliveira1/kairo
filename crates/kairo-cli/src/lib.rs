@@ -1,10 +1,12 @@
 //! Kairo CLI: commands, initialization, and daemon.
 
+pub mod agent_mgmt;
 pub mod cli;
 pub mod daemon;
 pub mod hooks;
 pub mod hygiene;
 pub mod init;
+pub mod install;
 pub mod ipc_handler;
 pub mod llm;
 pub mod process;
@@ -13,23 +15,27 @@ pub mod session;
 pub mod triage;
 
 use std::env;
+use std::fs;
+use std::fs::OpenOptions;
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
 use kairo_core::{
-    load_all_agents, load_global_config, now_epoch_ms, parse_duration_secs, AgentConfig, AgentMode,
-    KairoPaths, MemoryRecord, NewEvent, RunRecord, ScheduleRecord,
+    is_valid_agent_id, load_all_agents, load_global_config, now_epoch_ms, parse_duration_secs,
+    AgentConfig, AgentMode, KairoPaths, MemoryRecord, NewEvent, RunRecord, ScheduleRecord,
 };
-use kairo_db::{CostReportRow, DbHandle, EmitResult};
+use kairo_db::{CostReportRow, DbHandle, EmitResult, SessionAttachment};
 use kairo_ipc::{IpcClient, IpcRequest, IpcResponse, MAX_WAIT_SECS};
 use serde_json::Value;
+use tokio::io::AsyncReadExt;
 
+use crate::agent_mgmt::CreateAgentArgs;
 use crate::cli::{
-    AgentCommand, Cli, Command, CostCommand, DaemonCommand, HygieneCommand, MemCommand, RunCommand,
-    RunsCommand, ScheduleCommand,
+    AgentCommand, Cli, Command, CostCommand, DaemonCommand, HygieneCommand, InstallClientArg,
+    MemCommand, RunCommand, RunsCommand, ScheduleCommand,
 };
-use crate::daemon::resolve_workspace;
-
+use crate::install::InstallClient;
 /// Executes a parsed CLI command.
 pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     let Cli {
@@ -51,17 +57,47 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             init::init_home(&paths).await?;
             println!("initialized home={}", paths.home().display());
         }
+        Command::Install { client, dir } => {
+            let client = match client {
+                InstallClientArg::Claude => InstallClient::Claude,
+                InstallClientArg::Agents => InstallClient::Agents,
+                InstallClientArg::All => InstallClient::All,
+            };
+            let installed = install::run_install(&paths, client, dir).await?;
+            for path in installed {
+                println!("installed {}", path.display());
+            }
+        }
         Command::Daemon { action } => match action {
-            DaemonCommand::Start { once } => {
-                let daemon = daemon::Daemon::load(paths.clone()).await?;
-                if once {
-                    let processed = daemon.run_once().await?;
-                    println!("processed={processed}");
-                } else {
-                    println!("daemon started home={}", paths.home().display());
-                    daemon.run_forever().await?;
-                    println!("daemon stopped");
+            DaemonCommand::Start { once, background } => {
+                if once && background {
+                    bail!("choose either --once or --background");
                 }
+                if background {
+                    handle_daemon_background(&paths, &socket_path).await?;
+                } else {
+                    let daemon = daemon::Daemon::load(paths.clone()).await?;
+                    if once {
+                        let processed = daemon.run_once().await?;
+                        println!("processed={processed}");
+                    } else {
+                        println!("daemon started home={}", paths.home().display());
+                        daemon.run_forever().await?;
+                        println!("daemon stopped");
+                    }
+                }
+            }
+            DaemonCommand::Status => {
+                ipc_request(&IpcClient::new(socket_path), IpcRequest::Ping)
+                    .await
+                    .context("daemon is not running")?;
+                println!("daemon status=running");
+            }
+            DaemonCommand::Stop => {
+                let client = IpcClient::new(socket_path.clone());
+                ipc_request(&client, IpcRequest::Shutdown).await?;
+                wait_for_socket_close(&socket_path, Duration::from_secs(5)).await?;
+                println!("daemon stopped");
             }
         },
         Command::Emit {
@@ -115,6 +151,17 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             }
             handle_claim_command(&paths, &socket_path, agent, wait_secs, json).await?;
         }
+        Command::Attach {
+            id,
+            pid,
+            wake_cmd,
+            json,
+        } => {
+            handle_attach(&paths, &socket_path, id, pid, wake_cmd, json).await?;
+        }
+        Command::Detach { id } => {
+            handle_detach(&paths, &socket_path, &id).await?;
+        }
         Command::Mem { action, agent } => {
             let token = resolve_run_token(&paths, run_token, agent.as_deref())?;
             let client = IpcClient::new(socket_path);
@@ -140,26 +187,72 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             .await?;
         }
         Command::Agent { action } => {
-            match &action {
-                AgentCommand::List => {}
-                AgentCommand::Pause { id } | AgentCommand::Resume { id } => {
-                    ensure_agent_exists(&paths, id)?;
-                }
-            }
-
             let db = DbHandle::open(&paths.db_file())
                 .await
                 .context("open the Kairo database")?;
 
             match action {
                 AgentCommand::List => list_agents(&paths, &db).await?,
+                AgentCommand::Create {
+                    id,
+                    role,
+                    role_file,
+                    pulse,
+                    pulse_reason,
+                    delivery,
+                    wake_cmd,
+                    always_on,
+                } => {
+                    agent_mgmt::create_agent(
+                        &paths,
+                        &socket_path,
+                        CreateAgentArgs {
+                            id: id.clone(),
+                            role,
+                            role_file,
+                            pulse,
+                            pulse_reason,
+                            delivery: delivery.into(),
+                            wake_cmd,
+                            always_on,
+                        },
+                    )
+                    .await?;
+                    println!("agent={id} created");
+                }
+                AgentCommand::Role {
+                    id,
+                    set,
+                    file,
+                    stdin,
+                } => {
+                    ensure_agent_exists(&paths, &id)?;
+                    let content = resolve_role_input(set, file, stdin).await?;
+                    match content {
+                        Some(content) => {
+                            agent_mgmt::update_agent_role(&paths, &socket_path, &id, &content)
+                                .await?;
+                            println!("agent={id} role=updated");
+                        }
+                        None => match agent_mgmt::read_role_full(&paths, &id) {
+                            Some(role) => print!("{role}"),
+                            None => println!("no role"),
+                        },
+                    }
+                }
+                AgentCommand::Delete { id } => {
+                    agent_mgmt::delete_agent(&paths, &socket_path, &db, &id).await?;
+                    println!("agent={id} deleted");
+                }
                 AgentCommand::Pause { id } => {
+                    ensure_agent_exists(&paths, &id)?;
                     db.set_agent_mode(id.clone(), AgentMode::Paused, now_epoch_ms())
                         .await
                         .context("pause agent")?;
                     println!("agent={id} mode=paused");
                 }
                 AgentCommand::Resume { id } => {
+                    ensure_agent_exists(&paths, &id)?;
                     db.set_agent_mode(id.clone(), AgentMode::Active, now_epoch_ms())
                         .await
                         .context("resume agent")?;
@@ -194,14 +287,21 @@ fn is_admin_command(command: &Command) -> bool {
     matches!(
         command,
         Command::Init
+            | Command::Install { .. }
             | Command::Daemon { .. }
             | Command::Emit { .. }
             | Command::Next { .. }
             | Command::Wait { .. }
+            | Command::Attach { .. }
+            | Command::Detach { .. }
             | Command::Hygiene { .. }
             | Command::Cost { .. }
             | Command::Agent {
-                action: AgentCommand::Pause { .. } | AgentCommand::Resume { .. }
+                action: AgentCommand::Create { .. }
+                    | AgentCommand::Role { .. }
+                    | AgentCommand::Delete { .. }
+                    | AgentCommand::Pause { .. }
+                    | AgentCommand::Resume { .. }
             }
     )
 }
@@ -616,6 +716,234 @@ async fn handle_hygiene_command(paths: &KairoPaths, action: HygieneCommand) -> a
     Ok(())
 }
 
+async fn handle_daemon_background(
+    paths: &KairoPaths,
+    socket_path: &std::path::Path,
+) -> anyhow::Result<()> {
+    let probe = IpcClient::new(socket_path.to_path_buf()).with_timeout(Duration::from_millis(500));
+    if matches!(
+        probe.request(&IpcRequest::Ping).await,
+        Ok(IpcResponse::Ok { .. })
+    ) {
+        bail!("a daemon is already running at {}", socket_path.display());
+    }
+
+    let binary = env::current_exe().context("resolve the Kairo binary")?;
+    let absolute_home =
+        std::path::absolute(paths.home()).context("resolve the absolute Kairo home")?;
+    let log_path = paths.daemon_log_file();
+    let log = open_daemon_log(&log_path)?;
+    let log_error = log.try_clone().context("clone the daemon log handle")?;
+
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .arg("--home")
+        .arg(&absolute_home)
+        .args(["daemon", "start"])
+        .env_remove("KAIRO_RUN_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_error));
+    crate::process::configure_process_group(&mut command);
+    let child = command.spawn().context("start the background daemon")?;
+
+    wait_for_daemon_ping(socket_path, Duration::from_secs(5)).await?;
+    println!(
+        "daemon started home={} pid={}",
+        paths.home().display(),
+        child.id().unwrap_or(0)
+    );
+    Ok(())
+}
+
+fn open_daemon_log(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create daemon log directory {}", parent.display()))?;
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .with_context(|| format!("open daemon log {}", path.display()))
+}
+
+async fn wait_for_daemon_ping(
+    socket_path: &std::path::Path,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let client =
+            IpcClient::new(socket_path.to_path_buf()).with_timeout(Duration::from_millis(500));
+        if matches!(
+            client.request(&IpcRequest::Ping).await,
+            Ok(IpcResponse::Ok { .. })
+        ) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("daemon did not answer on {}", socket_path.display());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_for_socket_close(
+    socket_path: &std::path::Path,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while socket_path.exists() {
+        if tokio::time::Instant::now() >= deadline {
+            bail!("daemon socket {} did not close", socket_path.display());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+async fn handle_attach(
+    paths: &KairoPaths,
+    socket_path: &std::path::Path,
+    agent_id: String,
+    pid: Option<i64>,
+    wake_cmd: Option<String>,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    let agent = load_agent_by_id(paths, &agent_id)?;
+    let now_ms = now_epoch_ms();
+    let attachment = SessionAttachment {
+        agent_id: agent_id.clone(),
+        session_pid: pid.or_else(agent_mgmt::detect_host_session_pid),
+        wake_cmd: wake_cmd.filter(|cmd| !cmd.trim().is_empty()),
+        attached_at: now_ms,
+        last_seen_at: now_ms,
+    };
+
+    let db = DbHandle::open(&paths.db_file())
+        .await
+        .context("open the Kairo database")?;
+    let client = IpcClient::new(socket_path.to_path_buf()).with_timeout(Duration::from_secs(2));
+    if ipc_alive(&client).await {
+        let response = client
+            .request(&IpcRequest::AttachSession {
+                agent_id: agent_id.clone(),
+                session_pid: attachment.session_pid,
+                wake_cmd: attachment.wake_cmd.clone(),
+            })
+            .await
+            .context("attach the session over IPC")?;
+        if let IpcResponse::Err { code, message } = response {
+            bail!("{code}: {message}");
+        }
+    } else {
+        db.attach_session(attachment.clone())
+            .await
+            .context("attach the session")?;
+    }
+
+    let attachment = db
+        .get_session_attachment(agent_id.clone())
+        .await
+        .context("read the session attachment")?
+        .unwrap_or(attachment);
+    let pending_count = db
+        .count_pending_events(Some(agent_id.clone()))
+        .await
+        .context("count pending events")?;
+    let output =
+        agent_mgmt::build_attach_output(paths, &db, &agent, &attachment, pending_count, as_json)
+            .await?;
+    print!("{output}");
+    if !output.ends_with('\n') {
+        println!();
+    }
+    Ok(())
+}
+
+async fn handle_detach(
+    paths: &KairoPaths,
+    socket_path: &std::path::Path,
+    agent_id: &str,
+) -> anyhow::Result<()> {
+    ensure_agent_exists(paths, agent_id)?;
+    let db = DbHandle::open(&paths.db_file())
+        .await
+        .context("open the Kairo database")?;
+    let client = IpcClient::new(socket_path.to_path_buf()).with_timeout(Duration::from_secs(2));
+    if ipc_alive(&client).await {
+        let response = client
+            .request(&IpcRequest::DetachSession {
+                agent_id: agent_id.to_string(),
+            })
+            .await
+            .context("detach the session over IPC")?;
+        if let IpcResponse::Err { code, message } = response {
+            bail!("{code}: {message}");
+        }
+    } else {
+        db.detach_session(agent_id.to_string())
+            .await
+            .context("detach the session")?;
+    }
+    session::remove_session_token(paths, agent_id);
+    println!("detached agent={agent_id}");
+    Ok(())
+}
+
+async fn ipc_alive(client: &IpcClient) -> bool {
+    matches!(
+        client.request(&IpcRequest::Ping).await,
+        Ok(IpcResponse::Ok { .. })
+    )
+}
+
+async fn resolve_role_input(
+    set: Option<String>,
+    file: Option<std::path::PathBuf>,
+    stdin: bool,
+) -> anyhow::Result<Option<String>> {
+    let provided = usize::from(set.is_some()) + usize::from(file.is_some()) + usize::from(stdin);
+    if provided > 1 {
+        bail!("provide only one of --set, --file, or --stdin");
+    }
+    if let Some(role) = set {
+        return Ok(Some(role));
+    }
+    if let Some(path) = file {
+        return Ok(Some(
+            fs::read_to_string(&path)
+                .with_context(|| format!("read role file {}", path.display()))?,
+        ));
+    }
+    if stdin {
+        let mut role = String::new();
+        tokio::io::stdin()
+            .read_to_string(&mut role)
+            .await
+            .context("read the role from stdin")?;
+        return Ok(Some(role));
+    }
+    Ok(None)
+}
+
+fn load_agent_by_id(paths: &KairoPaths, agent_id: &str) -> anyhow::Result<AgentConfig> {
+    if !is_valid_agent_id(agent_id) {
+        bail!("invalid agent id '{agent_id}'");
+    }
+    load_all_agents(&paths.agents_dir())
+        .context("load agents")?
+        .into_iter()
+        .find(|agent| agent.agent.id == agent_id)
+        .with_context(|| format!("agent '{agent_id}' does not exist"))
+}
+
 async fn list_agents(paths: &KairoPaths, db: &DbHandle) -> anyhow::Result<()> {
     let mut agents = load_all_agents(&paths.agents_dir()).context("load agents")?;
     agents.sort_by(|left, right| left.agent.id.cmp(&right.agent.id));
@@ -626,24 +954,44 @@ async fn list_agents(paths: &KairoPaths, db: &DbHandle) -> anyhow::Result<()> {
     }
 
     let modes = db.get_agent_modes().await.context("read agent modes")?;
-    println!("ID  MODE  PENDING  WORKSPACE");
+    let mut attachments = db
+        .list_session_attachments()
+        .await
+        .context("read live attachments")?
+        .into_iter()
+        .map(|attachment| (attachment.agent_id.clone(), attachment))
+        .collect::<std::collections::HashMap<_, _>>();
+
+    println!("ID  STATUS  PENDING  LAST_RUN  ROLE");
     for agent in agents {
-        let mode = modes
-            .get(&agent.agent.id)
-            .copied()
-            .unwrap_or(agent.agent.mode);
+        let agent_id = &agent.agent.id;
+        let mode = modes.get(agent_id).copied().unwrap_or(agent.agent.mode);
+        let attachment = attachments.remove(agent_id);
+        let attached_alive = attachment
+            .as_ref()
+            .is_some_and(|attachment| attachment.session_pid.is_none_or(agent_mgmt::is_pid_alive));
+        let status = if mode == AgentMode::Paused {
+            "paused"
+        } else if attached_alive {
+            "online"
+        } else if agent.session.require_attach {
+            "offline"
+        } else {
+            "active"
+        };
         let pending = db
-            .count_pending_events(Some(agent.agent.id.clone()))
+            .count_pending_events(Some(agent_id.clone()))
             .await
             .context("count pending events")?;
-        let workspace = resolve_workspace(paths.home(), &agent.agent.workspace);
-        println!(
-            "{}  {}  {}  {}",
-            agent.agent.id,
-            mode,
-            pending,
-            workspace.display()
-        );
+        let last_run = db
+            .list_runs(Some(agent_id.clone()), 1)
+            .await
+            .context("read the last run")?
+            .first()
+            .map_or_else(|| "-".to_string(), |run| run.id.clone());
+        let role =
+            agent_mgmt::read_role_summary(paths, agent_id).unwrap_or_else(|| "-".to_string());
+        println!("{agent_id}  {status}  {pending}  {last_run}  {role}");
     }
     Ok(())
 }
@@ -700,12 +1048,20 @@ mod tests {
     fn admin_commands_are_blocked_inside_an_agent_run() {
         for args in [
             vec!["init"],
+            vec!["install", "--dir", "/tmp/kairo-skills"],
             vec!["daemon", "start"],
+            vec!["daemon", "status"],
+            vec!["daemon", "stop"],
             vec!["emit", "--agent", "example", "--type", "message"],
             vec!["next", "--agent", "example"],
             vec!["wait", "--agent", "example"],
+            vec!["attach", "example"],
+            vec!["detach", "example"],
             vec!["hygiene", "run"],
             vec!["cost", "report"],
+            vec!["agent", "create", "example-2"],
+            vec!["agent", "role", "example", "--set", "role"],
+            vec!["agent", "delete", "example"],
             vec!["agent", "pause", "example"],
             vec!["agent", "resume", "example"],
         ] {

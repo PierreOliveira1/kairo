@@ -1,5 +1,3 @@
-//! Durable Kairo persistence: SQLite in WAL mode with a dedicated writer actor.
-
 pub mod actor;
 pub mod error;
 pub mod migrations;

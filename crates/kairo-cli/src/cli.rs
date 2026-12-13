@@ -1,5 +1,3 @@
-//! Kairo command-line interface definitions.
-
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -45,6 +43,17 @@ pub enum Command {
         /// Root directory for the skill tree instead of the client defaults.
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
+    },
+
+    /// Upgrade the kairo binary from GitHub Releases.
+    Upgrade {
+        /// Check for a newer version without replacing the binary.
+        #[arg(long)]
+        check: bool,
+
+        /// Install a specific release tag (for example v0.1.0).
+        #[arg(long, value_name = "TAG")]
+        version: Option<String>,
     },
 
     /// Controls the daemon.
@@ -340,7 +349,6 @@ pub enum MemCommand {
     },
 }
 
-/// Mirror of `MemoryKind` for the clap parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 #[value(rename_all = "snake_case")]
 pub enum MemoryKindArg {
@@ -408,7 +416,6 @@ pub enum RunCommand {
     },
 }
 
-/// Mirror of the statuses accepted by `run finish`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 #[value(rename_all = "snake_case")]
 pub enum RunStatusArg {

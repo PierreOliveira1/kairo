@@ -1,5 +1,3 @@
-//! Kairo foundation: domain, identifiers, paths, and configuration.
-
 pub mod config;
 pub mod domain;
 pub mod error;

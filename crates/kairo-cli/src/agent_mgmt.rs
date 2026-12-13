@@ -1,5 +1,3 @@
-//! Conversational agent management: create, role, delete, and attach output.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -26,7 +24,6 @@ pub struct CreateAgentArgs {
     pub always_on: bool,
 }
 
-/// True when `pid` names a process this user can signal.
 pub fn is_pid_alive(pid: i64) -> bool {
     if pid <= 1 {
         return false;
@@ -49,10 +46,6 @@ pub fn is_pid_alive(pid: i64) -> bool {
     }
 }
 
-/// Detects the host process that owns this live session.
-///
-/// Harnesses often launch the CLI through `sh -c` or `bash -c`; in that case the
-/// grandparent is the process whose lifetime represents the session.
 pub fn detect_host_session_pid() -> Option<i64> {
     #[cfg(unix)]
     {

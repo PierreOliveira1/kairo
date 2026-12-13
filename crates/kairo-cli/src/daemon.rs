@@ -1,5 +1,3 @@
-//! Session-First daemon: triage, ready notifications, and push wake.
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -1146,7 +1144,6 @@ pub(crate) fn resolve_workspace(home: &Path, workspace: &Path) -> PathBuf {
     }
 }
 
-/// True when the workspace overlaps the Kairo home, sessions, or agents.
 pub(crate) fn workspace_exposes_kairo_internals(workspace: &Path, paths: &KairoPaths) -> bool {
     let workspace = resolve_for_containment(workspace);
     let home = resolve_for_containment(paths.home());

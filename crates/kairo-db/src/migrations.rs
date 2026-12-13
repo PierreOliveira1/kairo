@@ -1,5 +1,3 @@
-//! Kairo SQLite PRAGMAs and migrations.
-
 use kairo_core::now_epoch_ms;
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use std::time::{Duration, Instant};
@@ -145,13 +143,8 @@ CREATE TABLE IF NOT EXISTS session_attachments (
 "#;
 
 pub fn configure_pragmas(conn: &Connection) -> Result<(), DbError> {
-    // busy_timeout must be active before any lock attempt (WAL, concurrent
-    // migrations, and claims).
     conn.busy_timeout(Duration::from_millis(5000))?;
 
-    // `PRAGMA journal_mode = WAL` can return SQLITE_BUSY without consulting the
-    // busy handler while another connection is switching journal mode, so we
-    // retry until the deadline before giving up.
     enable_wal(conn)?;
 
     conn.execute_batch(
@@ -199,8 +192,7 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
     )?;
 
     apply_migration(&tx, MIGRATION_VERSION_V1, SCHEMA_V1)?;
-    // Keep legacy databases that already recorded version 2 from another
-    // schema shape compatible with the session-attachments table.
+
     tx.execute_batch(SCHEMA_V2)?;
     apply_migration(&tx, MIGRATION_VERSION_V2, SCHEMA_V2)?;
 

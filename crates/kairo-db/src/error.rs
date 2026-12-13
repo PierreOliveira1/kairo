@@ -1,5 +1,3 @@
-//! Kairo persistence-layer errors.
-
 use thiserror::Error;
 
 #[derive(Debug, Error)]

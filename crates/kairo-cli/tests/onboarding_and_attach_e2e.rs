@@ -1,5 +1,3 @@
-//! E2E for conversational onboarding, roles, attach/detach, and hot reload.
-
 #![cfg(unix)]
 
 use std::fs;

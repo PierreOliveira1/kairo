@@ -1,5 +1,3 @@
-//! Installs the conversational Kairo skill for supported live-session clients.
-
 use std::fs;
 use std::path::PathBuf;
 
@@ -15,7 +13,6 @@ pub enum InstallClient {
     All,
 }
 
-/// Installs the skill and initializes the home idempotently.
 pub async fn run_install(
     paths: &KairoPaths,
     client: InstallClient,

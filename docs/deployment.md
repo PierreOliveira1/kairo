@@ -238,9 +238,33 @@ lose recent WAL transactions.
 
 ## Upgrades
 
-Install the new binary over the old path, restart the service, and verify the
-logs. Database migrations are idempotent and run when the daemon opens the
-database. Back up the database before upgrading.
+Use `kairo upgrade` to install a newer release:
+
+```bash
+kairo upgrade --check
+kairo upgrade
+kairo upgrade --version v0.1.0
+```
+
+`kairo upgrade` downloads the matching asset from the Kairo GitHub Releases,
+verifies its SHA-256 checksum against `checksums.txt`, and replaces the binary.
+On a systemd or launchd host, restart the service after upgrading:
+
+```bash
+sudo systemctl restart kairo
+# or
+launchctl kickstart -k gui/$(id -u)/com.kairo.daemon
+```
+
+You can also download a release tarball directly from
+https://github.com/PierreOliveira1/kairo/releases or run the installer:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/PierreOliveira1/kairo/main/install.sh | sh
+```
+
+Database migrations are idempotent and run when the daemon opens the database.
+Back up the database before upgrading.
 
 ## Health checks
 

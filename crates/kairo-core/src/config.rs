@@ -1,5 +1,3 @@
-//! Kairo paths and declarative configuration (`config.toml`, `agent.toml`).
-
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -21,8 +19,6 @@ impl KairoPaths {
         Self { home }
     }
 
-    /// Resolves the home directory with priority: explicit argument > `KAIRO_HOME` >
-    /// `$HOME/.kairo`.
     pub fn resolve(explicit_home: Option<PathBuf>) -> Result<Self, CoreError> {
         if let Some(home) = explicit_home {
             return Ok(Self::from_home(home));
@@ -108,7 +104,7 @@ pub struct DaemonConfig {
     pub heartbeat_secs: u64,
     pub max_concurrent_runs: usize,
     pub log_format: String,
-    /// UTC cron for the `memory-hygiene` routine (disabled when absent).
+
     pub hygiene_cron: Option<String>,
 }
 
@@ -354,10 +350,6 @@ pub fn load_agent(path: &Path) -> Result<AgentConfig, CoreError> {
     Ok(config)
 }
 
-/// Loads every agent from `agents/<dir>/agent.toml` in deterministic order.
-///
-/// Directories without `agent.toml` are skipped. A missing agents directory
-/// yields an empty list.
 pub fn load_all_agents(agents_dir: &Path) -> Result<Vec<AgentConfig>, CoreError> {
     if !agents_dir.exists() {
         return Ok(Vec::new());

@@ -1,5 +1,3 @@
-//! Idempotent initialization of a Kairo home.
-
 use std::fs;
 use std::path::Path;
 
@@ -42,9 +40,6 @@ cooldown_secs = 0
 const CORE_ALWAYS_ON_SKILL: &str = include_str!("../../../skills/core-always-on.md");
 const MEMORY_HYGIENE_SKILL: &str = include_str!("../../../skills/memory-hygiene.md");
 
-/// Creates the minimal home structure and initializes the database.
-///
-/// Existing files are never overwritten.
 pub async fn init_home(paths: &KairoPaths) -> anyhow::Result<()> {
     #[cfg(unix)]
     let home_existed = paths.home().exists();

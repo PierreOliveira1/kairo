@@ -1,5 +1,3 @@
-//! E2E for initialization, the queue, agent admin, and examples.
-
 #![cfg(unix)]
 
 use std::fs;

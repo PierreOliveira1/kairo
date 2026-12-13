@@ -1,5 +1,3 @@
-//! Kairo NDJSON UDS client.
-
 use std::path::PathBuf;
 use std::time::Duration;
 

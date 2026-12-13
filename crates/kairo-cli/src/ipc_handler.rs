@@ -1,5 +1,3 @@
-//! Daemon IPC handler: memories, schedules, session claims, and run completion.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -924,7 +922,6 @@ async fn renew_session_lease(
     }
 }
 
-/// Read-only lease check: checking a stale session must not extend its lease.
 async fn previous_run_active(
     context: &HandlerContext,
     state: &ActiveRunState,

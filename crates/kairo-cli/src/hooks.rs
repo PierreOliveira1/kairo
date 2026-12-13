@@ -1,8 +1,3 @@
-//! Kairo lifecycle hooks: operator shell command or HTTP(S) POST.
-//!
-//! The target always comes from `agent.toml` (the operator), never from the
-//! agent. This is why the only shell use allowed in Kairo lives here.
-
 use std::env;
 use std::process::Stdio;
 use std::time::Duration;
@@ -37,8 +32,6 @@ impl HookEvent {
     }
 }
 
-/// `http://`/`https://` targets receive a JSON POST; any other target runs via
-/// `/bin/sh -c` with the JSON on stdin.
 pub async fn dispatch_hook(target: &str, event: HookEvent, payload: Value) -> anyhow::Result<()> {
     let envelope = json!({
         "event": event.as_str(),
@@ -53,7 +46,6 @@ pub async fn dispatch_hook(target: &str, event: HookEvent, payload: Value) -> an
     run_shell_hook(target, &envelope).await
 }
 
-/// Fires the hook without ever taking down the daemon or the run.
 pub async fn dispatch_hook_best_effort(target: Option<&str>, event: HookEvent, payload: Value) {
     let Some(target) = target else {
         return;

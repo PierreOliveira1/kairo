@@ -1,5 +1,3 @@
-//! E2E for triage decisions, circuit breakers, and memory hygiene.
-
 #![cfg(unix)]
 
 use std::fs;

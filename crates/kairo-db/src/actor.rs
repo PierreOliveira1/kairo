@@ -1,6 +1,3 @@
-//! SQLite writer actor: a dedicated thread owns the `Connection` and receives
-//! commands over an `mpsc` channel.
-
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
@@ -320,12 +317,6 @@ impl DbHandle {
         .await
     }
 
-    /// Ends the run in `waiting`, releases the lock, and returns the event to the queue.
-    ///
-    /// The deferred run moves to `stage = triage`: no CLI runner executed, so it
-    /// does not count toward the per-entity cooldown or retry limit. The
-    /// `completion.event_status` is ignored: the event always returns as
-    /// `pending` with the new `available_at`.
     pub async fn defer_event(
         &self,
         run_id: String,
@@ -391,10 +382,6 @@ impl DbHandle {
         .await
     }
 
-    /// Aggregates runs by agent and stage since `since_ms`.
-    ///
-    /// `agent_id` optionally filters a single agent. Rows are ordered by agent
-    /// and stage for a deterministic table.
     pub async fn cost_report(
         &self,
         since_ms: i64,
@@ -2824,10 +2811,10 @@ mod tests {
             .expect("temp_store");
 
         assert!(journal_mode.eq_ignore_ascii_case("wal"));
-        assert_eq!(synchronous, 1); // NORMAL
+        assert_eq!(synchronous, 1);
         assert_eq!(busy_timeout, 5000);
         assert_eq!(foreign_keys, 1);
-        assert_eq!(temp_store, 2); // MEMORY
+        assert_eq!(temp_store, 2);
     }
 
     #[tokio::test]
@@ -3281,7 +3268,6 @@ mod tests {
             .expect("fetch missing event")
             .is_none());
 
-        // The lock was released: another event for the same entity can be claimed.
         handle
             .emit_event(new_event("agent-a", Some("after-complete")))
             .await
@@ -4538,7 +4524,7 @@ mod tests {
     async fn fire_due_cron_schedule_advances_next_run() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (handle, _path) = open_db(&dir).await;
-        let now = 1_704_067_200_000; // 2024-01-01T00:00:00Z
+        let now = 1_704_067_200_000;
         let five_minutes = 5 * 60 * 1_000;
 
         let id = handle

@@ -28,6 +28,9 @@ the following commands fail with the admin-gate error and exit code 1:
 
 - `init`
 - `install`
+- `upgrade`
+- `attach`
+- `detach`
 - `daemon`
 - `emit`
 - `hygiene`
@@ -67,6 +70,22 @@ idempotently. `--client` defaults to `all` and selects the target:
 `--dir <PATH>` overrides `--client` and installs directly to
 `<PATH>/kairo/SKILL.md`. Running the command again is safe and keeps the home
 idempotent.
+
+### `kairo upgrade`
+
+```
+kairo upgrade [--check] [--version <TAG>]
+```
+
+Downloads the matching release asset from the Kairo GitHub Releases, verifies
+its SHA-256 checksum against `checksums.txt`, and replaces the current `kairo`
+binary.
+
+- `--check` reports whether an update is available without installing it.
+- `--version <TAG>` installs a specific release, for example `v0.1.0`.
+
+The command is blocked by the admin gate while `KAIRO_RUN_TOKEN` is present in
+the environment.
 
 ### `kairo daemon start [--once] [--background]`
 

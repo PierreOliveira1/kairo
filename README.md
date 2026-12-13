@@ -12,12 +12,55 @@ Codex, Antigravity, Maestri, tmux, or any other live terminal, and calls
 calls an optional model for cheap triage and memory hygiene. Everything else is
 queue, lease, schedule, budget, and memory correctness.
 
+## Install
+
+### Prebuilt binary (recommended)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/PierreOliveira1/kairo/main/install.sh | sh
+```
+
+The installer detects macOS or Linux and arm64 or x86_64, downloads the matching
+release asset, verifies its SHA-256 checksum from `checksums.txt`, and installs
+`kairo` to `~/.local/bin`. Override the destination with `KAIRO_INSTALL_DIR` and
+pin a release with `KAIRO_VERSION=v0.1.0`.
+
+### Cargo from git
+
+```bash
+cargo install --git https://github.com/PierreOliveira1/kairo.git kairo-cli
+```
+
+### From source
+
+```bash
+git clone https://github.com/PierreOliveira1/kairo.git
+cd kairo
+cargo install --path crates/kairo-cli
+```
+
+Then install the conversational skill:
+
+```bash
+kairo install
+```
+
+Keep the binary current with:
+
+```bash
+kairo upgrade --check                 # report whether a newer release exists
+kairo upgrade                         # install the latest release
+kairo upgrade --version v0.1.0        # install a specific release
+```
+
+`kairo upgrade` downloads the matching release asset and verifies its SHA-256
+checksum before replacing the binary.
+
 ## Quickstart
 
-1. Install the binary and the conversational skill:
+1. Install the binary (see [Install](#install)) and the conversational skill:
 
    ```bash
-   cargo install --path crates/kairo-cli
    kairo install
    ```
 
@@ -89,6 +132,8 @@ a single daemon. Sessions never write SQLite directly.
   OpenAI-compatible model decide whether an event is worth a full session turn.
 - **Harness-neutral:** Claude Code, OpenCode, Codex, Antigravity, Maestri, tmux,
   or a plain shell. Kairo only needs a process that can call the `kairo` CLI.
+- **Self-upgrade:** `kairo upgrade` checks GitHub Releases and verifies the
+  SHA-256 checksum before replacing the binary.
 
 ## Architecture
 
@@ -118,9 +163,7 @@ schema, IPC protocol, and lease semantics.
 ## Manual walkthrough
 
 ```bash
-cargo install --path crates/kairo-cli   # installs `kairo` into ~/.cargo/bin
-# Alternative without installing: ./target/debug/kairo
-
+# Assumes kairo is installed; see Install above.
 export KAIRO_HOME="$HOME/.kairo"
 kairo init
 ```

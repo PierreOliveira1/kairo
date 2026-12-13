@@ -104,10 +104,23 @@ calls an optional model for cheap triage and memory hygiene.
   `daemon status`, `daemon stop`, `emit`, `next`, `wait`, `mem query|put`,
   `schedule add|cancel|list`, `run heartbeat|finish`,
   `agent create|role|delete|list|pause|resume`, `attach`, `detach`,
-  `runs tail`, `hygiene run`, and `cost report`.
+  `runs tail`, `hygiene run`, `cost report`, and `upgrade`.
 - `kairo agent pause|resume` persists an agent mode override in SQLite.
 - `kairo runs tail` and `kairo cost report` expose tokens, cost, and stage
   totals.
+
+#### Distribution and upgrades
+
+- `install.sh` one-liner for macOS arm64/x86_64 and Linux x86_64/aarch64. It
+  downloads `kairo-<tag>-<target>.tar.gz`, verifies the SHA-256 checksum from
+  `checksums.txt`, and installs to `~/.local/bin` (override with
+  `KAIRO_INSTALL_DIR`).
+- `kairo upgrade [--check] [--version <TAG>]` downloads the matching release
+  asset, verifies its SHA-256 checksum, and replaces the binary. It is blocked
+  by the admin gate while `KAIRO_RUN_TOKEN` is present.
+- GitHub Actions release workflow builds the four targets, packages
+  `kairo-<tag>-<target>.tar.gz`, generates `checksums.txt`, and publishes the
+  GitHub Release with generated notes.
 
 #### Deployment and documentation
 
@@ -132,5 +145,8 @@ calls an optional model for cheap triage and memory hygiene.
   through `/bin/sh -c`; they use a cleared environment, their own process
   groups, and a 15-second cap, and never interpolate untrusted event data.
 - Config schedules are protected from agent cancellation.
+- `install.sh` and `kairo upgrade` verify the SHA-256 checksum before installing
+  or replacing the binary, and `kairo upgrade` is blocked by the admin gate
+  while `KAIRO_RUN_TOKEN` is present.
 - Kairo does not sandbox the harness; tool permissions and credentials remain
   with the harness and dedicated CLIs. This limit is documented explicitly.

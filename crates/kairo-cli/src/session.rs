@@ -1,5 +1,3 @@
-//! Session token storage and secure wake command dispatch.
-
 use std::env;
 use std::fs;
 use std::io::Write;

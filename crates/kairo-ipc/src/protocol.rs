@@ -1,5 +1,3 @@
-//! NDJSON messages exchanged between the CLI, live sessions, and the daemon.
-
 use kairo_core::{MemoryKind, RunStatus};
 use serde::{Deserialize, Serialize};
 

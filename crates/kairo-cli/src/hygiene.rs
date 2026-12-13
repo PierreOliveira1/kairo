@@ -1,6 +1,3 @@
-//! `memory-hygiene` routine: expires TTLs and consolidates duplicate memories
-//! with the optional `[llm]` model, recording the run and the agent digest.
-
 use std::collections::HashSet;
 use std::fs;
 
@@ -18,7 +15,6 @@ use crate::llm::{
 };
 use crate::prompt::escape_untrusted_delimiters;
 
-/// Embedded hygiene skill used as a fallback when the home has no file.
 pub const MEMORY_HYGIENE_SKILL: &str = include_str!("../../../skills/memory-hygiene.md");
 
 const HYGIENE_WINDOW_MS: i64 = 86_400_000;
@@ -200,8 +196,6 @@ pub async fn run_memory_hygiene(
         }
     };
 
-    // Write merged memories before archiving: a failure in the middle never
-    // loses the original memories.
     let mut merged_created = 0u64;
     for memory in plan.merged {
         if let Err(error) = db.put_memory(memory).await {
@@ -287,15 +281,12 @@ struct MergedMemory {
     content: String,
 }
 
-/// Validated plan: IDs to archive and merged memories to write first.
 #[derive(Debug)]
 struct HygienePlan {
     archive_ids: Vec<String>,
     merged: Vec<NewMemory>,
 }
 
-/// Reads hygiene JSON strictly: any invalid item in `merged` invalidates the
-/// whole batch, so nothing is archived halfway.
 fn parse_hygiene_payload(raw: &str) -> anyhow::Result<HygienePayload> {
     let body = extract_json_body(raw);
     if body.is_empty() {
@@ -370,11 +361,6 @@ fn parse_merged_memory(value: &Value) -> anyhow::Result<MergedMemory> {
     })
 }
 
-/// Validates the plan against the batch read before any mutation.
-///
-/// `merged.entity_id` must belong to the memories that will be archived (or,
-/// without archive IDs, to the recent batch). This keeps an entity memory from
-/// leaking into global or another entity.
 fn plan_hygiene(
     agent_id: &str,
     payload: &HygienePayload,
@@ -401,9 +387,6 @@ fn plan_hygiene(
         .map(|memory| memory.entity_id.clone())
         .collect();
 
-    // `entity_id = null` is only safe when the whole archived batch is global:
-    // in a mixed batch, merging entity memories into a global one would leak
-    // data.
     let merged_global_allowed = if archived_memories.is_empty() {
         recent.iter().all(|memory| memory.entity_id.is_none())
     } else {
@@ -462,7 +445,6 @@ fn memories_payload(agent_id: &str, recent: &[MemoryRecord]) -> anyhow::Result<S
     .context("serialize hygiene memory batch")
 }
 
-/// Keeps only IDs that were in the read batch, without duplicates.
 fn valid_archive_ids(candidates: Vec<String>, recent: &[MemoryRecord]) -> Vec<String> {
     let mut seen = HashSet::new();
     candidates

@@ -1,5 +1,3 @@
-//! Kairo NDJSON UDS server.
-
 use std::future::Future;
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
@@ -30,7 +28,6 @@ pub struct IpcServer {
 }
 
 impl IpcServer {
-    /// Creates the parent directory (0700), the socket, and restricts its permission to 0600.
     pub fn bind(socket_path: &Path) -> Result<Self, IpcError> {
         ensure_parent_dir(socket_path)?;
 

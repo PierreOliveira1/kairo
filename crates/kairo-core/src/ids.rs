@@ -1,5 +1,3 @@
-//! Prefixed ULID identifier generation for Kairo.
-
 use ulid::Ulid;
 
 fn prefixed(prefix: &str) -> String {
@@ -57,7 +55,7 @@ mod tests {
     fn run_token_concatenates_two_ulids() {
         let token = new_run_token();
         assert!(token.starts_with("rt_"));
-        // "rt_" + 26 + 26 ULID characters in Crockford base32.
+
         assert_eq!(token.len(), 3 + 26 + 26);
         assert_ne!(token, new_run_token());
     }

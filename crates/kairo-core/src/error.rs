@@ -1,5 +1,3 @@
-//! Typed errors for the Kairo foundation.
-
 use thiserror::Error;
 
 #[derive(Debug, Error)]

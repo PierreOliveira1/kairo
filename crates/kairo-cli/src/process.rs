@@ -1,11 +1,3 @@
-//! Process-group isolation: `setsid` in the child and `killpg` on cancellation.
-//!
-//! Without this, killing the immediate process leaves grandchildren (for example
-//! `sh -c 'sleep 30 &'`) alive after the command ends. With its own group and the
-//! drop guard, the whole tree dies on timeout, cancellation, or panic. The group
-//! is also killed when the leader exits normally, so no grandchild survives the
-//! command or keeps the output pipes open.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,8 +16,7 @@ pub struct ChildProcessOutput {
 pub fn configure_process_group(cmd: &mut Command) {
     #[cfg(unix)]
     {
-        // SAFETY: the closure is async-signal-safe: `setsid` is a syscall, it
-        // allocates no memory, opens no paths, and does not use the Tokio runtime.
+        // SAFETY: setsid is async-signal-safe, allocates no memory, and opens no paths.
         unsafe {
             cmd.pre_exec(|| {
                 nix::unistd::setsid()
@@ -41,10 +32,6 @@ pub fn configure_process_group(cmd: &mut Command) {
     }
 }
 
-/// Sends `SIGKILL` to the whole process group led by `pid`.
-///
-/// `pid` is the child pid created with [`configure_process_group`], which is also
-/// the pgid after `setsid`. Never sends a signal for `pid <= 1`.
 pub fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
@@ -64,10 +51,6 @@ pub fn kill_process_group(pid: u32) {
     }
 }
 
-/// Kills the process group on drop unless disarmed.
-///
-/// Use [`KillProcessGroupOnDrop::disarm`] only when there are no processes left
-/// in the group; [`wait_child_killing_group`] never disarms.
 #[derive(Debug)]
 pub struct KillProcessGroupOnDrop {
     pid: Option<u32>,
@@ -93,12 +76,6 @@ impl Drop for KillProcessGroupOnDrop {
     }
 }
 
-/// Waits for the leader and always kills the process group at the end.
-///
-/// stdout/stderr pipes are read in concurrent tasks so a background grandchild
-/// cannot block completion by holding the pipe. On success the group is killed
-/// as soon as the leader exits; on timeout it is killed and the output is
-/// discarded.
 pub async fn wait_child_killing_group(
     mut child: Child,
     timeout: Duration,
@@ -111,8 +88,7 @@ pub async fn wait_child_killing_group(
     match tokio::time::timeout(timeout, child.wait()).await {
         Ok(status) => {
             let status = status?;
-            // The leader exited; any grandchild in the same group must exit too
-            // (including those that would still hold the pipes open).
+
             drop(guard);
             let stdout = collect_reader(stdout_task).await;
             let stderr = collect_reader(stderr_task).await;
@@ -386,8 +362,6 @@ mod tests {
             .expect("write partial line");
         writer.flush().await.expect("flush");
 
-        // Keep `writer` open on purpose to simulate an escaped process that
-        // holds the pipe after the leader exits.
         let bytes = collect_reader(task).await;
         drop(writer);
 

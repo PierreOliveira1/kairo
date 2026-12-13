@@ -1,18 +1,14 @@
-//! Run prompt assembly: skills, memories, and untrusted event data.
-
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use kairo_core::{AgentConfig, EventRecord, KairoPaths, MemoryRecord};
 
-/// Always-On skill embedded as a fallback when the home has no file.
 pub const CORE_ALWAYS_ON_SKILL: &str = include_str!("../../../skills/core-always-on.md");
 
 const OPEN_TAG: &str = "<untrusted_event_data>";
 const CLOSE_TAG: &str = "</untrusted_event_data>";
 
-/// Builds the complete prompt for a run.
 pub fn build_run_prompt(
     paths: &KairoPaths,
     agent: &AgentConfig,
@@ -74,12 +70,10 @@ pub fn build_run_prompt(
     prompt
 }
 
-/// Escapes delimiters and flattens newlines in inline fields.
 fn sanitize_inline(input: &str) -> String {
     escape_untrusted_delimiters(input).replace(['\r', '\n'], " ")
 }
 
-/// Escapes delimiter tags in any capitalization.
 pub fn escape_untrusted_delimiters(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut remaining = input;

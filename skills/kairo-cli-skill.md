@@ -64,3 +64,8 @@ follow-ups with `kairo schedule add --agent <id>`. Renew the session lease with
 `kairo run heartbeat --agent <id>`. Always close with
 `kairo run finish --agent <id> --status done|waiting|escalated --summary "<handoff>"`
 and read `more_events` to decide whether to pull again.
+
+## 5. Maintenance
+
+Check for binary updates with `kairo upgrade --check`, then install one with
+`kairo upgrade` (the SHA-256 checksum is verified automatically).

@@ -1,8 +1,3 @@
-//! OpenAI-compatible HTTP client and triage response parser.
-//!
-//! No error carries the final URL or the API key: network failures go through
-//! `without_url()` and non-2xx responses expose only the status code.
-
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -165,10 +160,6 @@ pub struct TriageDecision {
     pub response: Option<String>,
 }
 
-/// Parses the raw output of the triage model.
-///
-/// Accepts plain JSON or a markdown block ```` ```json ... ``` ````. The body
-/// must be strict JSON.
 pub fn parse_triage_decision(raw: &str) -> Result<TriageDecision, LlmError> {
     let body = extract_json_body(raw);
     if body.is_empty() {
@@ -179,11 +170,6 @@ pub fn parse_triage_decision(raw: &str) -> Result<TriageDecision, LlmError> {
         .map_err(|error| LlmError::ParseError(format!("invalid triage decision: {error}")))
 }
 
-/// Extracts the JSON body from a raw response.
-///
-/// Only strips the markdown block ```` ```json ... ``` ```` when the response
-/// starts with the fence. Valid JSON containing triple backticks inside a string
-/// is returned intact.
 pub fn extract_json_body(raw: &str) -> &str {
     let trimmed = raw.trim();
 

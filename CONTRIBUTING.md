@@ -15,8 +15,8 @@ SQLite is bundled through `rusqlite`; no system SQLite package is required.
 ## Setup
 
 ```bash
-git clone <your-fork>
-cd Kairo
+git clone https://github.com/PierreOliveira1/kairo.git
+cd kairo
 cargo build
 cargo test -j 1 -p kairo-core -- --test-threads=1
 ```

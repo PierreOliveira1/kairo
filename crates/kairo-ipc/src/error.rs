@@ -1,5 +1,3 @@
-//! Kairo local IPC protocol errors.
-
 use thiserror::Error;
 
 #[derive(Debug, Error)]

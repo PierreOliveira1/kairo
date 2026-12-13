@@ -1,5 +1,3 @@
-//! E2E for Session-First pull, wake delivery, and token safety.
-
 #![cfg(unix)]
 
 use std::fs;

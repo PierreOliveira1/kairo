@@ -1,5 +1,3 @@
-//! Domain types shared across Kairo crates.
-
 use std::fmt;
 use std::str::FromStr;
 
@@ -261,7 +259,7 @@ mod tests {
     #[test]
     fn now_epoch_ms_is_a_plausible_unix_timestamp() {
         let now = now_epoch_ms();
-        // 2024-01-01 in milliseconds; ensures the clock has not reset to 1970.
+
         assert!(now > 1_704_067_200_000);
     }
 }

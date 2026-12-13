@@ -1,8 +1,3 @@
-//! Two-layer triage: deterministic prefilter and an optional model pass.
-//!
-//! Event data is always wrapped in `<untrusted_event_data>`; the model never
-//! receives it as instructions.
-
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -44,10 +39,6 @@ pub enum TriageOutcome {
     Escalate { reason: String },
 }
 
-/// Runs the prefilter and optional model triage for a claimed event.
-///
-/// Returns `Ok(None)` when the agent has no enabled triage: the event goes
-/// straight to the session after the daemon circuit breakers.
 pub async fn run_triage(
     db: &DbHandle,
     global: &GlobalConfig,
@@ -317,8 +308,6 @@ async fn run_prefilter(
 
     let exchange = async move {
         if let Some(mut stdin) = stdin {
-            // The prefilter may ignore stdin and exit early; the decision is
-            // the exit code, so write failures do not change the result.
             let _ = stdin.write_all(payload.as_bytes()).await;
             let _ = stdin.shutdown().await;
         }

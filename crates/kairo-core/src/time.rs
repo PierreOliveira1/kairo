@@ -1,5 +1,3 @@
-//! Kairo time and scheduling: human-readable durations and UTC cron.
-
 use std::str::FromStr;
 
 use chrono::DateTime;
@@ -42,26 +40,17 @@ pub fn parse_duration_secs(raw: &str) -> Result<u64, CoreError> {
         .ok_or_else(|| CoreError::InvalidConfig(format!("duration '{raw}' exceeds the u64 limit")))
 }
 
-/// UTC timestamp of `00:00:00.000` for the day containing `now_ms`.
-///
-/// Uses integer arithmetic with `div_euclid`, so timestamps before the epoch
-/// also fall at the start of their day.
 pub fn utc_start_of_day_ms(now_ms: i64) -> i64 {
     const DAY_MS: i64 = 86_400_000;
     now_ms.div_euclid(DAY_MS) * DAY_MS
 }
 
-/// Computes the next cron instant strictly after `after_ms`.
-///
-/// Accepts 5-field expressions (`min hour dom month dow`) and 6/7-field
-/// expressions in the `cron` crate format (`sec min hour dom month dow [year]`).
 pub fn next_cron_epoch_ms(expr: &str, after_ms: i64) -> Result<i64, CoreError> {
     let fields: Vec<&str> = expr.split_whitespace().collect();
     let candidates: Vec<String> = match fields.len() {
         5 => {
             let dow = convert_unix_dow_field(fields[4])?;
-            // Unix semantics: DOM and DOW are ORed only when both are
-            // restricted; a field starting with `*` counts as unrestricted.
+
             if !fields[2].starts_with('*') && !fields[4].starts_with('*') {
                 vec![
                     format!(
@@ -105,8 +94,6 @@ pub fn next_cron_epoch_ms(expr: &str, after_ms: i64) -> Result<i64, CoreError> {
     })
 }
 
-/// Converts the Unix day-of-week field (0/7 = Sunday) to the `cron` crate
-/// (1 = Sunday ... 7 = Saturday).
 fn convert_unix_dow_field(field: &str) -> Result<String, CoreError> {
     let mut converted = Vec::new();
 
@@ -203,7 +190,7 @@ fn invalid_dow(field: &str) -> CoreError {
 mod tests {
     use super::*;
 
-    const AFTER: i64 = 1_704_067_200_000; // 2024-01-01T00:00:00Z
+    const AFTER: i64 = 1_704_067_200_000;
 
     #[test]
     fn parses_duration_suffixes() {

@@ -1,5 +1,3 @@
-//! Kairo CLI: commands, initialization, and daemon.
-
 pub mod agent_mgmt;
 pub mod cli;
 pub mod daemon;
@@ -13,6 +11,7 @@ pub mod process;
 pub mod prompt;
 pub mod session;
 pub mod triage;
+pub mod upgrade;
 
 use std::env;
 use std::fs;
@@ -36,7 +35,7 @@ use crate::cli::{
     MemCommand, RunCommand, RunsCommand, ScheduleCommand,
 };
 use crate::install::InstallClient;
-/// Executes a parsed CLI command.
+
 pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     let Cli {
         home,
@@ -67,6 +66,9 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             for path in installed {
                 println!("installed {}", path.display());
             }
+        }
+        Command::Upgrade { check, version } => {
+            upgrade::run_upgrade(check, version).await?;
         }
         Command::Daemon { action } => match action {
             DaemonCommand::Start { once, background } => {
@@ -288,6 +290,7 @@ fn is_admin_command(command: &Command) -> bool {
         command,
         Command::Init
             | Command::Install { .. }
+            | Command::Upgrade { .. }
             | Command::Daemon { .. }
             | Command::Emit { .. }
             | Command::Next { .. }
@@ -1049,6 +1052,7 @@ mod tests {
         for args in [
             vec!["init"],
             vec!["install", "--dir", "/tmp/kairo-skills"],
+            vec!["upgrade", "--check"],
             vec!["daemon", "start"],
             vec!["daemon", "status"],
             vec!["daemon", "stop"],

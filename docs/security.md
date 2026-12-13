@@ -44,8 +44,12 @@ budgets, and memories; it does not take over the harness.
 - **Session tokens.** Tokens are `0600` inside a `0700` directory, are rejected
   when the path is a symlink or permissions are loose, and are never printed by
   `kairo next` or `kairo wait`.
-- **Admin boundary.** Admin commands are blocked while `KAIRO_RUN_TOKEN` is
-  present in the environment, including an empty value.
+- **Admin boundary.** Admin commands, including `kairo upgrade`, are blocked
+  while `KAIRO_RUN_TOKEN` is present in the environment, including an empty
+  value.
+- **Release integrity.** `install.sh` and `kairo upgrade` verify the SHA-256
+  checksum of the downloaded asset against `checksums.txt` and abort on a
+  mismatch.
 - **Workspace containment.** A workspace cannot contain `..`, be the Kairo home
   or an ancestor of it, or overlap `<home>/sessions` or `<home>/agents`.
 - **Operator shell safety.** The only `/bin/sh -c` exceptions are
@@ -209,6 +213,8 @@ global memory.
   agent configuration if OS permissions allow it.
 - Attachment liveness is best-effort. PID reuse can delay the transition to
   `offline` until the next probe or an explicit `kairo detach`.
+- Release checksums detect corrupted or tampered downloads, but a compromised
+  GitHub account or release can replace both the asset and `checksums.txt`.
 - The admin gate is defense in depth, not an absolute boundary: a same-UID
   process can unset `KAIRO_RUN_TOKEN` or invoke the binary directly.
 - Operator shell commands (`wake_cmd`, hooks, prefilter) are trusted code. A

@@ -322,6 +322,22 @@ async fn pull_round_trip_uses_private_token_and_more_events() {
         .await,
     );
 
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ready: i64 = rusqlite::Connection::open(paths.db_file())
+            .expect("open sqlite")
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE entity_id = 'lead:2' AND status = 'pending' AND triaged = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query triaged event");
+        if ready == 1 || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
     let finish = assert_success(
         run_kairo(
             paths.home(),

@@ -13,7 +13,6 @@ edition = "2021"
 license = "MIT"
 description = "Always-on autonomy runtime kernel for live AI agent sessions"
 repository = "https://github.com/PierreOliveira1/kairo"
-homepage = "https://github.com/PierreOliveira1/kairo"
 readme = "README.md"
 keywords = ["ai", "agents", "daemon", "autonomy", "sqlite"]
 categories = ["command-line-utilities", "development-tools"]

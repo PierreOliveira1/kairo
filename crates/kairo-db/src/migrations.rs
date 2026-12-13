@@ -10,8 +10,6 @@ const BUSY_RETRY_TIMEOUT: Duration = Duration::from_millis(5000);
 const BUSY_RETRY_DELAY: Duration = Duration::from_millis(20);
 
 const MIGRATION_VERSION_V1: i64 = 1;
-const MIGRATION_VERSION_V2: i64 = 2;
-const MIGRATION_VERSION_V3: i64 = 3;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS events (
@@ -26,11 +24,15 @@ CREATE TABLE IF NOT EXISTS events (
     wakeup_depth  INTEGER NOT NULL DEFAULT 0,
     available_at  INTEGER NOT NULL,
     created_at    INTEGER NOT NULL,
+    triaged       INTEGER NOT NULL DEFAULT 0,
     UNIQUE (agent_id, dedup_key)
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_poll
     ON events (status, available_at, priority DESC);
+
+CREATE INDEX IF NOT EXISTS idx_events_ready
+    ON events (agent_id, status, triaged, available_at, priority DESC);
 
 CREATE TABLE IF NOT EXISTS entity_locks (
     lock_key       TEXT PRIMARY KEY,
@@ -115,56 +117,11 @@ CREATE TABLE IF NOT EXISTS schedules (
 CREATE INDEX IF NOT EXISTS idx_schedules_due
     ON schedules (enabled, next_run_at);
 
-CREATE TABLE IF NOT EXISTS approvals (
-    id            TEXT PRIMARY KEY,
-    agent_id      TEXT NOT NULL,
-    run_id        TEXT REFERENCES runs (id),
-    tool_name     TEXT NOT NULL,
-    argv_json     TEXT NOT NULL,
-    payload_hash  TEXT NOT NULL,
-    summary       TEXT NOT NULL,
-    risk_level    TEXT NOT NULL,
-    status        TEXT NOT NULL,
-    result_json   TEXT,
-    expires_at    INTEGER,
-    created_at    INTEGER NOT NULL,
-    decided_at    INTEGER
-);
-
-CREATE TABLE IF NOT EXISTS tool_audit (
-    id           TEXT PRIMARY KEY,
-    agent_id     TEXT NOT NULL,
-    run_id       TEXT,
-    tool_name    TEXT NOT NULL,
-    argv_json    TEXT NOT NULL,
-    decision     TEXT NOT NULL,
-    exit_code    INTEGER,
-    duration_ms  INTEGER NOT NULL DEFAULT 0,
-    created_at   INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_tool_audit_rate
-    ON tool_audit (agent_id, tool_name, created_at);
-
 CREATE TABLE IF NOT EXISTS agent_overrides (
     agent_id    TEXT PRIMARY KEY,
     mode        TEXT NOT NULL,
     updated_at  INTEGER NOT NULL
 );
-"#;
-
-const SCHEMA_V2: &str = r#"
-ALTER TABLE tool_audit ADD COLUMN rule_cmd TEXT;
-
-CREATE INDEX IF NOT EXISTS idx_tool_audit_rule_rate
-    ON tool_audit (agent_id, tool_name, rule_cmd, created_at);
-"#;
-
-const SCHEMA_V3: &str = r#"
-ALTER TABLE events ADD COLUMN triaged INTEGER NOT NULL DEFAULT 0;
-
-CREATE INDEX IF NOT EXISTS idx_events_ready
-    ON events (agent_id, status, triaged, available_at, priority DESC);
 "#;
 
 pub fn configure_pragmas(conn: &Connection) -> Result<(), DbError> {
@@ -222,8 +179,6 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
     )?;
 
     apply_migration(&tx, MIGRATION_VERSION_V1, SCHEMA_V1)?;
-    apply_migration(&tx, MIGRATION_VERSION_V2, SCHEMA_V2)?;
-    apply_migration(&tx, MIGRATION_VERSION_V3, SCHEMA_V3)?;
 
     tx.commit()?;
     Ok(())

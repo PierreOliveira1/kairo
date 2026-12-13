@@ -8,12 +8,12 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 
 macro_rules! string_enum {
-    ($(#[$meta:meta])* $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+    ($(#[$meta:meta])* $name:ident { $( $(#[$variant_meta:meta])* $variant:ident => $text:literal ),+ $(,)? }) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
         pub enum $name {
-            $($variant),+
+            $( $(#[$variant_meta])* $variant ),+
         }
 
         impl $name {
@@ -47,12 +47,11 @@ macro_rules! string_enum {
 }
 
 string_enum! {
+    #[derive(Default)]
     AgentMode {
+        #[default]
+        Active => "active",
         Paused => "paused",
-        Observe => "observe",
-        Draft => "draft",
-        Supervised => "supervised",
-        Autonomous => "autonomous",
     }
 }
 
@@ -91,41 +90,6 @@ string_enum! {
         Preference => "preference",
         Decision => "decision",
         Lesson => "lesson",
-    }
-}
-
-string_enum! {
-    RiskLevel {
-        Low => "low",
-        Medium => "medium",
-        High => "high",
-    }
-}
-
-string_enum! {
-    ApprovalStatus {
-        Pending => "pending",
-        Approved => "approved",
-        Rejected => "rejected",
-        Expired => "expired",
-        Executed => "executed",
-    }
-}
-
-string_enum! {
-    PolicyEffect {
-        Allow => "allow",
-        Ask => "ask",
-        Deny => "deny",
-    }
-}
-
-string_enum! {
-    ToolDecision {
-        Allow => "allow",
-        Ask => "ask",
-        Deny => "deny",
-        RateLimited => "rate_limited",
     }
 }
 
@@ -224,36 +188,6 @@ pub struct ScheduleRecord {
     pub created_by_run: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApprovalRecord {
-    pub id: String,
-    pub agent_id: String,
-    pub run_id: Option<String>,
-    pub tool_name: String,
-    pub argv_json: String,
-    pub payload_hash: String,
-    pub summary: String,
-    pub risk_level: RiskLevel,
-    pub status: ApprovalStatus,
-    pub result_json: Option<String>,
-    pub expires_at: Option<i64>,
-    pub created_at: i64,
-    pub decided_at: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToolAuditRecord {
-    pub id: String,
-    pub agent_id: String,
-    pub run_id: Option<String>,
-    pub tool_name: String,
-    pub argv_json: String,
-    pub decision: ToolDecision,
-    pub exit_code: Option<i32>,
-    pub duration_ms: i64,
-    pub created_at: i64,
-}
-
 pub fn now_epoch_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -264,11 +198,11 @@ mod tests {
 
     #[test]
     fn enums_round_trip_from_str_and_display() {
-        assert_eq!(AgentMode::Paused.as_str(), "paused");
-        assert_eq!(AgentMode::Supervised.to_string(), "supervised");
+        assert_eq!(AgentMode::Active.as_str(), "active");
+        assert_eq!(AgentMode::Paused.to_string(), "paused");
         assert_eq!(
-            "autonomous".parse::<AgentMode>().expect("agent mode"),
-            AgentMode::Autonomous
+            "active".parse::<AgentMode>().expect("agent mode"),
+            AgentMode::Active
         );
         assert_eq!(EventStatus::Processing.as_str(), "processing");
         assert_eq!(
@@ -287,29 +221,16 @@ mod tests {
             "lesson".parse::<MemoryKind>().expect("memory kind"),
             MemoryKind::Lesson
         );
-        assert_eq!(
-            "medium".parse::<RiskLevel>().expect("risk level"),
-            RiskLevel::Medium
-        );
-        assert_eq!(
-            "executed".parse::<ApprovalStatus>().expect("approval"),
-            ApprovalStatus::Executed
-        );
-        assert_eq!(
-            "deny".parse::<PolicyEffect>().expect("policy effect"),
-            PolicyEffect::Deny
-        );
-        assert_eq!(
-            "rate_limited"
-                .parse::<ToolDecision>()
-                .expect("tool decision"),
-            ToolDecision::RateLimited
-        );
+    }
+
+    #[test]
+    fn agent_mode_defaults_to_active() {
+        assert_eq!(AgentMode::default(), AgentMode::Active);
     }
 
     #[test]
     fn enum_parsing_rejects_unknown_values() {
-        let err = "always_on".parse::<AgentMode>();
+        let err = "supervised".parse::<AgentMode>();
         assert!(matches!(
             err,
             Err(CoreError::InvalidEnum {
@@ -330,11 +251,11 @@ mod tests {
 
     #[test]
     fn enums_serialize_as_snake_case() {
-        let json = serde_json::to_string(&ToolDecision::RateLimited);
-        assert_eq!(json.ok().as_deref(), Some("\"rate_limited\""));
+        let json = serde_json::to_string(&AgentMode::Paused);
+        assert_eq!(json.ok().as_deref(), Some("\"paused\""));
 
-        let mode: AgentMode = serde_json::from_str("\"supervised\"").expect("valid enum");
-        assert_eq!(mode, AgentMode::Supervised);
+        let mode: AgentMode = serde_json::from_str("\"active\"").expect("valid enum");
+        assert_eq!(mode, AgentMode::Active);
     }
 
     #[test]

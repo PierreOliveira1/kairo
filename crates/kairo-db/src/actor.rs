@@ -8,10 +8,9 @@ use std::str::FromStr;
 use std::thread;
 
 use kairo_core::{
-    new_approval_id, new_audit_id, new_event_id, new_memory_id, new_run_id, new_schedule_id,
-    next_cron_epoch_ms, now_epoch_ms, AgentMode, ApprovalRecord, ApprovalStatus, EventRecord,
-    EventStatus, MemoryKind, MemoryRecord, NewEvent, RiskLevel, RunCompletion, RunRecord, RunStage,
-    RunStatus, ScheduleRecord, ToolDecision,
+    new_event_id, new_memory_id, new_run_id, new_schedule_id, next_cron_epoch_ms, now_epoch_ms,
+    AgentMode, EventRecord, EventStatus, MemoryKind, MemoryRecord, NewEvent, RunCompletion,
+    RunRecord, RunStage, RunStatus, ScheduleRecord,
 };
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, Value as SqlValue, ValueRef};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
@@ -41,9 +40,6 @@ const MEMORY_COLUMNS_QUALIFIED: &str = "memories.id, memories.agent_id, memories
 
 const SCHEDULE_COLUMNS: &str = "id, agent_id, entity_id, cron_expr, next_run_at, event_type, \
                                 payload_json, wakeup_depth, enabled, created_by_run";
-
-const APPROVAL_COLUMNS: &str = "id, agent_id, run_id, tool_name, argv_json, payload_hash, summary, \
-                                risk_level, status, result_json, expires_at, created_at, decided_at";
 
 const UNLOCKED_EVENT_FILTER: &str = "NOT EXISTS (
     SELECT 1 FROM entity_locks
@@ -98,30 +94,6 @@ pub struct ConfigScheduleSync {
     pub event_type: String,
     pub payload_json: String,
     pub enabled: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewToolAudit {
-    pub agent_id: String,
-    pub run_id: Option<String>,
-    pub tool_name: String,
-    pub argv_json: String,
-    pub decision: ToolDecision,
-    pub exit_code: Option<i32>,
-    pub duration_ms: i64,
-    pub rule_cmd: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewApproval {
-    pub agent_id: String,
-    pub run_id: Option<String>,
-    pub tool_name: String,
-    pub argv_json: String,
-    pub payload_hash: String,
-    pub summary: String,
-    pub risk_level: RiskLevel,
-    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -598,138 +570,6 @@ impl DbHandle {
             .await
     }
 
-    pub async fn record_tool_audit(&self, audit: NewToolAudit) -> Result<String, DbError> {
-        self.request(|reply| DbCommand::RecordToolAudit { audit, reply })
-            .await
-    }
-
-    pub async fn cancel_tool_audit_reservation(
-        &self,
-        id: String,
-        decision: ToolDecision,
-    ) -> Result<(), DbError> {
-        self.request(|reply| DbCommand::CancelToolAuditReservation {
-            id,
-            decision,
-            reply,
-        })
-        .await
-    }
-
-    pub async fn create_approval(&self, approval: NewApproval) -> Result<String, DbError> {
-        self.request(|reply| DbCommand::CreateApproval { approval, reply })
-            .await
-    }
-
-    pub async fn get_approval(&self, id: String) -> Result<Option<ApprovalRecord>, DbError> {
-        self.request(|reply| DbCommand::GetApproval { id, reply })
-            .await
-    }
-
-    pub async fn list_approvals(
-        &self,
-        agent_id: Option<String>,
-        status: Option<ApprovalStatus>,
-        limit: usize,
-    ) -> Result<Vec<ApprovalRecord>, DbError> {
-        self.request(|reply| DbCommand::ListApprovals {
-            agent_id,
-            status,
-            limit,
-            reply,
-        })
-        .await
-    }
-
-    pub async fn claim_approval_for_execution(
-        &self,
-        id: String,
-        now_ms: i64,
-    ) -> Result<ApprovalRecord, DbError> {
-        self.request(|reply| DbCommand::ClaimApprovalForExecution { id, now_ms, reply })
-            .await
-    }
-
-    pub async fn mark_approval_executed(
-        &self,
-        id: String,
-        result_json: String,
-    ) -> Result<bool, DbError> {
-        self.request(|reply| DbCommand::MarkApprovalExecuted {
-            id,
-            result_json,
-            reply,
-        })
-        .await
-    }
-
-    pub async fn reject_approval(
-        &self,
-        id: String,
-        reason: String,
-        now_ms: i64,
-    ) -> Result<bool, DbError> {
-        self.request(|reply| DbCommand::RejectApproval {
-            id,
-            reason,
-            now_ms,
-            reply,
-        })
-        .await
-    }
-
-    pub async fn mark_approval_rejected_from_approved(
-        &self,
-        id: String,
-        reason: String,
-        now_ms: i64,
-    ) -> Result<bool, DbError> {
-        self.request(|reply| DbCommand::MarkApprovalRejectedFromApproved {
-            id,
-            reason,
-            now_ms,
-            reply,
-        })
-        .await
-    }
-
-    /// Atomically reserves an `allow` call for a rule with a rate limit.
-    ///
-    /// Counts existing reservations for the same rule within the window and, if
-    /// the quota was not reached, inserts the audit row with a null `exit_code`.
-    /// Returns `Ok(None)` when the limit was reached.
-    pub async fn reserve_tool_call(
-        &self,
-        audit: NewToolAudit,
-        rule_cmd: String,
-        max_calls: u64,
-        since_ms: i64,
-    ) -> Result<Option<String>, DbError> {
-        self.request(|reply| DbCommand::ReserveToolCall {
-            audit,
-            rule_cmd,
-            max_calls,
-            since_ms,
-            reply,
-        })
-        .await
-    }
-
-    pub async fn finish_tool_audit(
-        &self,
-        id: String,
-        exit_code: Option<i32>,
-        duration_ms: i64,
-    ) -> Result<(), DbError> {
-        self.request(|reply| DbCommand::FinishToolAudit {
-            id,
-            exit_code,
-            duration_ms,
-            reply,
-        })
-        .await
-    }
-
     pub async fn get_run(&self, id: String) -> Result<Option<RunRecord>, DbError> {
         self.request(|reply| DbCommand::GetRun { id, reply }).await
     }
@@ -920,64 +760,6 @@ enum DbCommand {
     FireDueSchedules {
         now_ms: i64,
         reply: oneshot::Sender<Result<usize, DbError>>,
-    },
-    RecordToolAudit {
-        audit: NewToolAudit,
-        reply: oneshot::Sender<Result<String, DbError>>,
-    },
-    CancelToolAuditReservation {
-        id: String,
-        decision: ToolDecision,
-        reply: oneshot::Sender<Result<(), DbError>>,
-    },
-    CreateApproval {
-        approval: NewApproval,
-        reply: oneshot::Sender<Result<String, DbError>>,
-    },
-    GetApproval {
-        id: String,
-        reply: oneshot::Sender<Result<Option<ApprovalRecord>, DbError>>,
-    },
-    ListApprovals {
-        agent_id: Option<String>,
-        status: Option<ApprovalStatus>,
-        limit: usize,
-        reply: oneshot::Sender<Result<Vec<ApprovalRecord>, DbError>>,
-    },
-    ClaimApprovalForExecution {
-        id: String,
-        now_ms: i64,
-        reply: oneshot::Sender<Result<ApprovalRecord, DbError>>,
-    },
-    MarkApprovalExecuted {
-        id: String,
-        result_json: String,
-        reply: oneshot::Sender<Result<bool, DbError>>,
-    },
-    RejectApproval {
-        id: String,
-        reason: String,
-        now_ms: i64,
-        reply: oneshot::Sender<Result<bool, DbError>>,
-    },
-    MarkApprovalRejectedFromApproved {
-        id: String,
-        reason: String,
-        now_ms: i64,
-        reply: oneshot::Sender<Result<bool, DbError>>,
-    },
-    ReserveToolCall {
-        audit: NewToolAudit,
-        rule_cmd: String,
-        max_calls: u64,
-        since_ms: i64,
-        reply: oneshot::Sender<Result<Option<String>, DbError>>,
-    },
-    FinishToolAudit {
-        id: String,
-        exit_code: Option<i32>,
-        duration_ms: i64,
-        reply: oneshot::Sender<Result<(), DbError>>,
     },
     GetRun {
         id: String,
@@ -1277,84 +1059,6 @@ fn writer_loop(mut connection: Connection, mut rx: mpsc::Receiver<DbCommand>) {
                 let result = fire_due_schedules_sync(&mut connection, now_ms);
                 let _ = reply.send(result);
             }
-            DbCommand::RecordToolAudit { audit, reply } => {
-                let _ = reply.send(record_tool_audit_sync(&connection, &audit));
-            }
-            DbCommand::CancelToolAuditReservation {
-                id,
-                decision,
-                reply,
-            } => {
-                let result = cancel_tool_audit_reservation_sync(&connection, &id, decision);
-                let _ = reply.send(result);
-            }
-            DbCommand::CreateApproval { approval, reply } => {
-                let _ = reply.send(create_approval_sync(&connection, &approval));
-            }
-            DbCommand::GetApproval { id, reply } => {
-                let result = get_approval_sync(&connection, &id);
-                let _ = reply.send(result);
-            }
-            DbCommand::ListApprovals {
-                agent_id,
-                status,
-                limit,
-                reply,
-            } => {
-                let result = list_approvals_sync(&connection, agent_id.as_deref(), status, limit);
-                let _ = reply.send(result);
-            }
-            DbCommand::ClaimApprovalForExecution { id, now_ms, reply } => {
-                let result = claim_approval_for_execution_sync(&mut connection, &id, now_ms);
-                let _ = reply.send(result);
-            }
-            DbCommand::MarkApprovalExecuted {
-                id,
-                result_json,
-                reply,
-            } => {
-                let result = mark_approval_executed_sync(&connection, &id, &result_json);
-                let _ = reply.send(result);
-            }
-            DbCommand::RejectApproval {
-                id,
-                reason,
-                now_ms,
-                reply,
-            } => {
-                let result = reject_approval_sync(&mut connection, &id, &reason, now_ms);
-                let _ = reply.send(result);
-            }
-            DbCommand::MarkApprovalRejectedFromApproved {
-                id,
-                reason,
-                now_ms,
-                reply,
-            } => {
-                let result =
-                    mark_approval_rejected_from_approved_sync(&connection, &id, &reason, now_ms);
-                let _ = reply.send(result);
-            }
-            DbCommand::ReserveToolCall {
-                audit,
-                rule_cmd,
-                max_calls,
-                since_ms,
-                reply,
-            } => {
-                let result =
-                    reserve_tool_call_sync(&mut connection, &audit, &rule_cmd, max_calls, since_ms);
-                let _ = reply.send(result);
-            }
-            DbCommand::FinishToolAudit {
-                id,
-                exit_code,
-                duration_ms,
-                reply,
-            } => {
-                let result = finish_tool_audit_sync(&connection, &id, exit_code, duration_ms);
-                let _ = reply.send(result);
-            }
             DbCommand::GetRun { id, reply } => {
                 let result = get_run_sync(&connection, &id);
                 let _ = reply.send(result);
@@ -1467,7 +1171,7 @@ fn claim_next_event_sync(
     let runner_name = runner_by_agent
         .get(&event.agent_id)
         .cloned()
-        .unwrap_or_else(|| "unknown".to_string());
+        .unwrap_or_else(|| "session".to_string());
 
     tx.execute(
         "INSERT INTO entity_locks (lock_key, holder_run_id, leased_until)
@@ -2562,111 +2266,6 @@ fn sql_limit(limit: usize) -> Result<i64, DbError> {
     i64::try_from(limit).map_err(|_| DbError::InvalidData("limit exceeds i64::MAX".to_string()))
 }
 
-fn record_tool_audit_sync(
-    connection: &Connection,
-    audit: &NewToolAudit,
-) -> Result<String, DbError> {
-    let id = new_audit_id();
-    let created_at = now_epoch_ms();
-    connection.execute(
-        "INSERT INTO tool_audit (
-            id, agent_id, run_id, tool_name, argv_json, decision, exit_code,
-            duration_ms, created_at, rule_cmd
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            id,
-            audit.agent_id,
-            audit.run_id,
-            audit.tool_name,
-            audit.argv_json,
-            audit.decision.as_str(),
-            audit.exit_code,
-            audit.duration_ms,
-            created_at,
-            audit.rule_cmd,
-        ],
-    )?;
-    Ok(id)
-}
-
-fn cancel_tool_audit_reservation_sync(
-    connection: &Connection,
-    id: &str,
-    decision: ToolDecision,
-) -> Result<(), DbError> {
-    connection.execute(
-        "UPDATE tool_audit SET decision = ?2 WHERE id = ?1",
-        params![id, decision.as_str()],
-    )?;
-    Ok(())
-}
-
-fn reserve_tool_call_sync(
-    connection: &mut Connection,
-    audit: &NewToolAudit,
-    rule_cmd: &str,
-    max_calls: u64,
-    since_ms: i64,
-) -> Result<Option<String>, DbError> {
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-    let count: i64 = tx.query_row(
-        "SELECT COUNT(*)
-         FROM tool_audit
-         WHERE agent_id = ?1 AND tool_name = ?2 AND rule_cmd = ?3
-           AND decision = ?4 AND created_at >= ?5",
-        params![
-            audit.agent_id,
-            audit.tool_name,
-            rule_cmd,
-            ToolDecision::Allow.as_str(),
-            since_ms,
-        ],
-        |row| row.get(0),
-    )?;
-    let count = u64::try_from(count)
-        .map_err(|_| DbError::InvalidData("negative call count".to_string()))?;
-
-    if count >= max_calls {
-        tx.commit()?;
-        return Ok(None);
-    }
-
-    let id = new_audit_id();
-    tx.execute(
-        "INSERT INTO tool_audit (
-            id, agent_id, run_id, tool_name, argv_json, decision, exit_code,
-            duration_ms, created_at, rule_cmd
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, ?7, ?8)",
-        params![
-            id,
-            audit.agent_id,
-            audit.run_id,
-            audit.tool_name,
-            audit.argv_json,
-            ToolDecision::Allow.as_str(),
-            now_epoch_ms(),
-            rule_cmd,
-        ],
-    )?;
-    tx.commit()?;
-
-    Ok(Some(id))
-}
-
-fn finish_tool_audit_sync(
-    connection: &Connection,
-    id: &str,
-    exit_code: Option<i32>,
-    duration_ms: i64,
-) -> Result<(), DbError> {
-    connection.execute(
-        "UPDATE tool_audit SET exit_code = ?2, duration_ms = ?3 WHERE id = ?1",
-        params![id, exit_code, duration_ms],
-    )?;
-    Ok(())
-}
-
 fn get_run_sync(connection: &Connection, id: &str) -> Result<Option<RunRecord>, DbError> {
     let mut statement =
         connection.prepare(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ?1"))?;
@@ -2676,211 +2275,6 @@ fn get_run_sync(connection: &Connection, id: &str) -> Result<Option<RunRecord>, 
         Some(row) => Ok(Some(run_from_row(row)?)),
         None => Ok(None),
     }
-}
-
-fn create_approval_sync(
-    connection: &Connection,
-    approval: &NewApproval,
-) -> Result<String, DbError> {
-    let id = new_approval_id();
-    let created_at = now_epoch_ms();
-    connection.execute(
-        "INSERT INTO approvals (
-            id, agent_id, run_id, tool_name, argv_json, payload_hash, summary,
-            risk_level, status, result_json, expires_at, created_at, decided_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, NULL)",
-        params![
-            id,
-            approval.agent_id,
-            approval.run_id,
-            approval.tool_name,
-            approval.argv_json,
-            approval.payload_hash,
-            approval.summary,
-            approval.risk_level.as_str(),
-            ApprovalStatus::Pending.as_str(),
-            approval.expires_at,
-            created_at,
-        ],
-    )?;
-    Ok(id)
-}
-
-fn get_approval_sync(connection: &Connection, id: &str) -> Result<Option<ApprovalRecord>, DbError> {
-    let mut statement = connection.prepare(&format!(
-        "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE id = ?1"
-    ))?;
-    let mut rows = statement.query(params![id])?;
-
-    match rows.next()? {
-        Some(row) => Ok(Some(approval_from_row(row)?)),
-        None => Ok(None),
-    }
-}
-
-fn list_approvals_sync(
-    connection: &Connection,
-    agent_id: Option<&str>,
-    status: Option<ApprovalStatus>,
-    limit: usize,
-) -> Result<Vec<ApprovalRecord>, DbError> {
-    let limit = sql_limit(limit)?;
-    let status = status.map(|status| status.as_str());
-
-    let mut statement = connection.prepare(&format!(
-        "SELECT {APPROVAL_COLUMNS}
-         FROM approvals
-         WHERE (?1 IS NULL OR agent_id = ?1)
-           AND (?2 IS NULL OR status = ?2)
-         ORDER BY created_at DESC, id DESC
-         LIMIT ?3"
-    ))?;
-    let rows = statement.query_map(params![agent_id, status, limit], approval_from_row)?;
-
-    let mut approvals = Vec::new();
-    for row in rows {
-        approvals.push(row?);
-    }
-    Ok(approvals)
-}
-
-fn claim_approval_for_execution_sync(
-    connection: &mut Connection,
-    id: &str,
-    now_ms: i64,
-) -> Result<ApprovalRecord, DbError> {
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-    let approval = {
-        let mut statement = tx.prepare(&format!(
-            "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE id = ?1"
-        ))?;
-        let mut rows = statement.query(params![id])?;
-        match rows.next()? {
-            Some(row) => Some(approval_from_row(row)?),
-            None => None,
-        }
-    };
-
-    let Some(mut approval) = approval else {
-        tx.commit()?;
-        return Err(DbError::ApprovalNotFound { id: id.to_string() });
-    };
-
-    if approval.status != ApprovalStatus::Pending {
-        tx.commit()?;
-        return Err(DbError::ApprovalNotPending {
-            id: id.to_string(),
-            status: approval.status.as_str().to_string(),
-        });
-    }
-
-    if approval
-        .expires_at
-        .is_some_and(|expires_at| expires_at <= now_ms)
-    {
-        tx.execute(
-            "UPDATE approvals SET status = ?2, decided_at = ?3 WHERE id = ?1",
-            params![id, ApprovalStatus::Expired.as_str(), now_ms],
-        )?;
-        tx.commit()?;
-        return Err(DbError::ApprovalExpired { id: id.to_string() });
-    }
-
-    tx.execute(
-        "UPDATE approvals SET status = ?2, decided_at = ?3 WHERE id = ?1",
-        params![id, ApprovalStatus::Approved.as_str(), now_ms],
-    )?;
-    tx.commit()?;
-
-    approval.status = ApprovalStatus::Approved;
-    approval.decided_at = Some(now_ms);
-    Ok(approval)
-}
-
-fn mark_approval_executed_sync(
-    connection: &Connection,
-    id: &str,
-    result_json: &str,
-) -> Result<bool, DbError> {
-    let updated = connection.execute(
-        "UPDATE approvals
-         SET status = ?2, result_json = ?3
-         WHERE id = ?1 AND status = ?4",
-        params![
-            id,
-            ApprovalStatus::Executed.as_str(),
-            result_json,
-            ApprovalStatus::Approved.as_str(),
-        ],
-    )?;
-    Ok(updated > 0)
-}
-
-fn reject_approval_sync(
-    connection: &mut Connection,
-    id: &str,
-    reason: &str,
-    now_ms: i64,
-) -> Result<bool, DbError> {
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let result_json = approval_reason_json(reason);
-    let updated = tx.execute(
-        "UPDATE approvals
-         SET status = ?2, result_json = ?3, decided_at = ?4
-         WHERE id = ?1 AND status = ?5",
-        params![
-            id,
-            ApprovalStatus::Rejected.as_str(),
-            result_json,
-            now_ms,
-            ApprovalStatus::Pending.as_str(),
-        ],
-    )?;
-    tx.commit()?;
-    Ok(updated > 0)
-}
-
-fn mark_approval_rejected_from_approved_sync(
-    connection: &Connection,
-    id: &str,
-    reason: &str,
-    now_ms: i64,
-) -> Result<bool, DbError> {
-    let result_json = approval_reason_json(reason);
-    let updated = connection.execute(
-        "UPDATE approvals
-         SET status = ?2, result_json = ?3, decided_at = ?4
-         WHERE id = ?1 AND status = ?5",
-        params![
-            id,
-            ApprovalStatus::Rejected.as_str(),
-            result_json,
-            now_ms,
-            ApprovalStatus::Approved.as_str(),
-        ],
-    )?;
-    Ok(updated > 0)
-}
-
-fn approval_reason_json(reason: &str) -> String {
-    let mut json = String::with_capacity(reason.len() + 14);
-    json.push_str("{\"reason\":\"");
-    for character in reason.chars() {
-        match character {
-            '"' => json.push_str("\\\""),
-            '\\' => json.push_str("\\\\"),
-            '\n' => json.push_str("\\n"),
-            '\r' => json.push_str("\\r"),
-            '\t' => json.push_str("\\t"),
-            control if (control as u32) < 0x20 => {
-                json.push_str(&format!("\\u{:04x}", control as u32));
-            }
-            other => json.push(other),
-        }
-    }
-    json.push_str("\"}");
-    json
 }
 
 fn entity_lock_key(agent_id: &str, entity_id: Option<&str>) -> String {
@@ -2954,24 +2348,6 @@ fn schedule_from_row(row: &Row<'_>) -> rusqlite::Result<ScheduleRecord> {
         wakeup_depth: row.get("wakeup_depth")?,
         enabled: row.get("enabled")?,
         created_by_run: row.get("created_by_run")?,
-    })
-}
-
-fn approval_from_row(row: &Row<'_>) -> rusqlite::Result<ApprovalRecord> {
-    Ok(ApprovalRecord {
-        id: row.get("id")?,
-        agent_id: row.get("agent_id")?,
-        run_id: row.get("run_id")?,
-        tool_name: row.get("tool_name")?,
-        argv_json: row.get("argv_json")?,
-        payload_hash: row.get("payload_hash")?,
-        summary: row.get("summary")?,
-        risk_level: row.get::<_, DbEnum<RiskLevel>>("risk_level")?.0,
-        status: row.get::<_, DbEnum<ApprovalStatus>>("status")?.0,
-        result_json: row.get("result_json")?,
-        expires_at: row.get("expires_at")?,
-        created_at: row.get("created_at")?,
-        decided_at: row.get("decided_at")?,
     })
 }
 
@@ -3062,23 +2438,12 @@ mod tests {
             .expect("recorded migration");
         assert_eq!(applied, 1);
 
-        let applied_v2: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE version = 2",
-                [],
-                |row| row.get(0),
-            )
-            .expect("recorded v2 migration");
-        assert_eq!(applied_v2, 1);
-
-        let applied_v3: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE version = 3",
-                [],
-                |row| row.get(0),
-            )
-            .expect("recorded v3 migration");
-        assert_eq!(applied_v3, 1);
+        let migrations: i64 = connection
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .expect("recorded migrations");
+        assert_eq!(migrations, 1);
 
         let triaged_column: i64 = connection
             .query_row(
@@ -3089,38 +2454,48 @@ mod tests {
             .expect("triaged column");
         assert_eq!(triaged_column, 1);
 
-        let ready_index: i64 = connection
+        let event_indexes: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
-                 WHERE type = 'index' AND name = 'idx_events_ready'",
+                 WHERE type = 'index' AND name IN ('idx_events_poll', 'idx_events_ready')",
                 [],
                 |row| row.get(0),
             )
-            .expect("ready index");
-        assert_eq!(ready_index, 1);
+            .expect("event indexes");
+        assert_eq!(event_indexes, 2);
 
-        let rule_cmd_column: i64 = connection
+        let schedule_index: i64 = connection
             .query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('tool_audit') WHERE name = 'rule_cmd'",
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_schedules_due'",
                 [],
                 |row| row.get(0),
             )
-            .expect("rule_cmd column");
-        assert_eq!(rule_cmd_column, 1);
+            .expect("schedule index");
+        assert_eq!(schedule_index, 1);
 
         let tables: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
                  WHERE type = 'table' AND name IN (
                     'events', 'entity_locks', 'runs', 'memories', 'memories_fts',
-                    'schedules', 'approvals', 'tool_audit', 'agent_overrides',
-                    'schema_migrations'
+                    'schedules', 'agent_overrides', 'schema_migrations'
                  )",
                 [],
                 |row| row.get(0),
             )
             .expect("created tables");
-        assert_eq!(tables, 10);
+        assert_eq!(tables, 8);
+
+        let removed_tables: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name IN ('approvals', 'tool_audit')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("removed tables");
+        assert_eq!(removed_tables, 0);
 
         let triggers: i64 = connection
             .query_row(
@@ -4147,7 +3522,7 @@ mod tests {
             .is_empty());
 
         handle
-            .set_agent_mode("agent-a".to_string(), AgentMode::Autonomous, 100)
+            .set_agent_mode("agent-a".to_string(), AgentMode::Active, 100)
             .await
             .expect("set mode a");
         handle
@@ -4157,16 +3532,16 @@ mod tests {
 
         let modes = handle.get_agent_modes().await.expect("read modes");
         assert_eq!(modes.len(), 2);
-        assert_eq!(modes.get("agent-a"), Some(&AgentMode::Autonomous));
+        assert_eq!(modes.get("agent-a"), Some(&AgentMode::Active));
         assert_eq!(modes.get("agent-b"), Some(&AgentMode::Paused));
 
         handle
-            .set_agent_mode("agent-a".to_string(), AgentMode::Observe, 300)
+            .set_agent_mode("agent-a".to_string(), AgentMode::Active, 300)
             .await
             .expect("update mode a");
 
         let modes = handle.get_agent_modes().await.expect("re-read modes");
-        assert_eq!(modes.get("agent-a"), Some(&AgentMode::Observe));
+        assert_eq!(modes.get("agent-a"), Some(&AgentMode::Active));
         assert_eq!(modes.len(), 2);
     }
 
@@ -4725,300 +4100,6 @@ mod tests {
         );
     }
 
-    fn new_audit(agent_id: &str, tool_name: &str, decision: ToolDecision) -> NewToolAudit {
-        NewToolAudit {
-            agent_id: agent_id.to_string(),
-            run_id: None,
-            tool_name: tool_name.to_string(),
-            argv_json: r#"["status"]"#.to_string(),
-            decision,
-            exit_code: Some(0),
-            duration_ms: 12,
-            rule_cmd: None,
-        }
-    }
-
-    fn new_approval(agent_id: &str, expires_at: Option<i64>) -> NewApproval {
-        NewApproval {
-            agent_id: agent_id.to_string(),
-            run_id: None,
-            tool_name: "git".to_string(),
-            argv_json: r#"["push","origin","main"]"#.to_string(),
-            payload_hash: "hash-sha256".to_string(),
-            summary: "git push origin main".to_string(),
-            risk_level: RiskLevel::Medium,
-            expires_at,
-        }
-    }
-
-    #[tokio::test]
-    async fn reserve_tool_call_enforces_the_limit_per_rule() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (handle, path) = open_db(&dir).await;
-        let since_ms = now_epoch_ms() - 60_000;
-
-        let mut audit = new_audit("agent-a", "git", ToolDecision::Allow);
-        audit.rule_cmd = Some("git push *".to_string());
-
-        let first = handle
-            .reserve_tool_call(audit.clone(), "git push *".to_string(), 1, since_ms)
-            .await
-            .expect("first reservation")
-            .expect("first call reserved");
-        handle
-            .finish_tool_audit(first.clone(), Some(7), 42)
-            .await
-            .expect("finish audit");
-
-        let connection = Connection::open(&path).expect("open sqlite directly");
-        let (exit_code, duration_ms, rule_cmd): (Option<i32>, i64, Option<String>) = connection
-            .query_row(
-                "SELECT exit_code, duration_ms, rule_cmd FROM tool_audit WHERE id = ?1",
-                params![first],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .expect("audit finished");
-        assert_eq!(exit_code, Some(7));
-        assert_eq!(duration_ms, 42);
-        assert_eq!(rule_cmd.as_deref(), Some("git push *"));
-        drop(connection);
-
-        let second = handle
-            .reserve_tool_call(audit, "git push *".to_string(), 1, since_ms)
-            .await
-            .expect("second reservation");
-
-        assert!(second.is_none(), "per-rule limit must be respected");
-    }
-
-    #[tokio::test]
-    async fn reserve_tool_call_isolates_quotas_between_rules_of_the_same_tool() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (handle, _path) = open_db(&dir).await;
-        let since_ms = now_epoch_ms() - 60_000;
-
-        let mut push_audit = new_audit("agent-a", "git", ToolDecision::Allow);
-        push_audit.rule_cmd = Some("git push *".to_string());
-        let mut clean_audit = new_audit("agent-a", "git", ToolDecision::Allow);
-        clean_audit.rule_cmd = Some("git clean *".to_string());
-
-        assert!(handle
-            .reserve_tool_call(push_audit.clone(), "git push *".to_string(), 1, since_ms)
-            .await
-            .expect("push reservation")
-            .is_some());
-        assert!(handle
-            .reserve_tool_call(clean_audit, "git clean *".to_string(), 1, since_ms)
-            .await
-            .expect("clean reservation")
-            .is_some());
-        assert!(handle
-            .reserve_tool_call(push_audit, "git push *".to_string(), 1, since_ms)
-            .await
-            .expect("second push reservation")
-            .is_none());
-    }
-
-    #[tokio::test]
-    async fn approval_lifecycle_claims_once_then_marks_executed() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (handle, _path) = open_db(&dir).await;
-
-        let id = handle
-            .create_approval(new_approval("agent-a", None))
-            .await
-            .expect("create approval");
-        assert!(id.starts_with("apr_"));
-
-        let stored = handle
-            .get_approval(id.clone())
-            .await
-            .expect("fetch approval")
-            .expect("approval exists");
-        assert_eq!(stored.status, ApprovalStatus::Pending);
-        assert_eq!(stored.agent_id, "agent-a");
-        assert_eq!(stored.risk_level, RiskLevel::Medium);
-        assert_eq!(stored.summary, "git push origin main");
-        assert_eq!(stored.payload_hash, "hash-sha256");
-        assert!(stored.created_at > 0);
-        assert_eq!(stored.decided_at, None);
-
-        let pending = handle
-            .list_approvals(
-                Some("agent-a".to_string()),
-                Some(ApprovalStatus::Pending),
-                10,
-            )
-            .await
-            .expect("list pending");
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].id, id);
-
-        let claimed = handle
-            .claim_approval_for_execution(id.clone(), 5_000)
-            .await
-            .expect("claim");
-        assert_eq!(claimed.status, ApprovalStatus::Approved);
-        assert_eq!(claimed.decided_at, Some(5_000));
-
-        let second = handle.claim_approval_for_execution(id.clone(), 5_001).await;
-        assert!(matches!(
-            second,
-            Err(DbError::ApprovalNotPending { ref status, .. }) if status == "approved"
-        ));
-
-        assert!(handle
-            .mark_approval_executed(id.clone(), r#"{"exit_code":0}"#.to_string())
-            .await
-            .expect("mark executed"));
-
-        let executed = handle
-            .get_approval(id.clone())
-            .await
-            .expect("fetch executed")
-            .expect("approval exists");
-        assert_eq!(executed.status, ApprovalStatus::Executed);
-        assert_eq!(executed.result_json.as_deref(), Some(r#"{"exit_code":0}"#));
-        assert!(!handle
-            .mark_approval_executed(id, "{}".to_string())
-            .await
-            .expect("second execution"));
-    }
-
-    #[tokio::test]
-    async fn reject_approval_stores_escaped_reason_and_prevents_claim() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (handle, _path) = open_db(&dir).await;
-
-        let id = handle
-            .create_approval(new_approval("agent-a", None))
-            .await
-            .expect("create approval");
-
-        assert!(handle
-            .reject_approval(
-                id.clone(),
-                "high risk: \"production\"\n\u{1}".to_string(),
-                2_000,
-            )
-            .await
-            .expect("reject"));
-
-        let rejected = handle
-            .get_approval(id.clone())
-            .await
-            .expect("fetch rejected")
-            .expect("approval exists");
-        assert_eq!(rejected.status, ApprovalStatus::Rejected);
-        assert_eq!(rejected.decided_at, Some(2_000));
-        assert_eq!(
-            rejected.result_json.as_deref(),
-            Some(r#"{"reason":"high risk: \"production\"\n\u0001"}"#)
-        );
-
-        assert!(!handle
-            .reject_approval(id.clone(), "again".to_string(), 3_000)
-            .await
-            .expect("second rejection"));
-        assert!(matches!(
-            handle.claim_approval_for_execution(id, 4_000).await,
-            Err(DbError::ApprovalNotPending { ref status, .. }) if status == "rejected"
-        ));
-    }
-
-    #[tokio::test]
-    async fn expired_approval_transitions_to_expired_and_cannot_be_claimed() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (handle, _path) = open_db(&dir).await;
-
-        let id = handle
-            .create_approval(new_approval("agent-a", Some(1_000)))
-            .await
-            .expect("create approval");
-
-        let result = handle.claim_approval_for_execution(id.clone(), 1_000).await;
-        assert!(matches!(
-            result,
-            Err(DbError::ApprovalExpired { id: ref expired }) if expired == &id
-        ));
-
-        let expired = handle
-            .get_approval(id.clone())
-            .await
-            .expect("fetch expired")
-            .expect("approval exists");
-        assert_eq!(expired.status, ApprovalStatus::Expired);
-        assert_eq!(expired.decided_at, Some(1_000));
-
-        assert!(matches!(
-            handle.claim_approval_for_execution(id, 1_001).await,
-            Err(DbError::ApprovalNotPending { ref status, .. }) if status == "expired"
-        ));
-        assert!(matches!(
-            handle
-                .claim_approval_for_execution("apr_missing".to_string(), 1)
-                .await,
-            Err(DbError::ApprovalNotFound { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn list_approvals_filters_and_orders_newest_first() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (handle, _path) = open_db(&dir).await;
-
-        let first = handle
-            .create_approval(new_approval("agent-a", None))
-            .await
-            .expect("first");
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        let second = handle
-            .create_approval(new_approval("agent-a", None))
-            .await
-            .expect("second");
-        handle
-            .reject_approval(second.clone(), "no".to_string(), 9_000)
-            .await
-            .expect("reject second");
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        let third = handle
-            .create_approval(new_approval("agent-b", None))
-            .await
-            .expect("third");
-
-        let all = handle
-            .list_approvals(None, None, 10)
-            .await
-            .expect("list all");
-        let ids: Vec<&str> = all.iter().map(|approval| approval.id.as_str()).collect();
-        assert_eq!(ids, vec![third.as_str(), second.as_str(), first.as_str()]);
-
-        let pending_a = handle
-            .list_approvals(
-                Some("agent-a".to_string()),
-                Some(ApprovalStatus::Pending),
-                10,
-            )
-            .await
-            .expect("pending for agent-a");
-        assert_eq!(pending_a.len(), 1);
-        assert_eq!(pending_a[0].id, first);
-
-        let rejected = handle
-            .list_approvals(None, Some(ApprovalStatus::Rejected), 10)
-            .await
-            .expect("rejected");
-        assert_eq!(rejected.len(), 1);
-        assert_eq!(rejected[0].id, second);
-
-        let limited = handle
-            .list_approvals(None, None, 1)
-            .await
-            .expect("limit one");
-        assert_eq!(limited.len(), 1);
-        assert_eq!(limited[0].id, third);
-    }
-
     async fn emit_event_id(handle: &DbHandle, agent_id: &str, dedup: &str) -> String {
         match handle
             .emit_event(new_event(agent_id, Some(dedup)))
@@ -5047,53 +4128,6 @@ mod tests {
             started_at: 0,
             finished_at: 0,
         }
-    }
-
-    #[tokio::test]
-    async fn cancelled_reservation_does_not_consume_the_rate_limit_quota() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (handle, path) = open_db(&dir).await;
-        let since_ms = now_epoch_ms() - 60_000;
-
-        let mut audit = new_audit("agent-a", "git", ToolDecision::Allow);
-        audit.exit_code = None;
-        audit.duration_ms = 0;
-        audit.rule_cmd = Some("git push *".to_string());
-
-        let reserved = handle
-            .reserve_tool_call(audit.clone(), "git push *".to_string(), 1, since_ms)
-            .await
-            .expect("first reservation")
-            .expect("quota free");
-        assert!(handle
-            .reserve_tool_call(audit.clone(), "git push *".to_string(), 1, since_ms)
-            .await
-            .expect("second reservation")
-            .is_none());
-
-        handle
-            .cancel_tool_audit_reservation(reserved.clone(), ToolDecision::Deny)
-            .await
-            .expect("cancel reservation");
-
-        let connection = Connection::open(&path).expect("open sqlite directly");
-        let (decision, exit_code): (String, Option<i32>) = connection
-            .query_row(
-                "SELECT decision, exit_code FROM tool_audit WHERE id = ?1",
-                params![reserved],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("cancelled reservation exists");
-        drop(connection);
-        assert_eq!(decision, ToolDecision::Deny.as_str());
-        assert_eq!(exit_code, None);
-
-        let renewed = handle
-            .reserve_tool_call(audit, "git push *".to_string(), 1, since_ms)
-            .await
-            .expect("reservation after cancellation")
-            .expect("the quota should become free again");
-        assert_ne!(renewed, reserved);
     }
 
     #[tokio::test]
@@ -5685,63 +4719,5 @@ mod tests {
             .expect("memories visible to agent-b");
         assert_eq!(visible_agent_b.len(), 1);
         assert_eq!(visible_agent_b[0].id, foreign);
-    }
-
-    #[tokio::test]
-    async fn approval_rejected_after_claim_never_stays_approved() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (handle, _path) = open_db(&dir).await;
-
-        let id = handle
-            .create_approval(new_approval("agent-a", None))
-            .await
-            .expect("create approval");
-
-        assert!(
-            !handle
-                .mark_approval_rejected_from_approved(
-                    id.clone(),
-                    "not claimed yet".to_string(),
-                    1_000,
-                )
-                .await
-                .expect("invalid transition is simply ignored"),
-            "a pending approval does not transition without a claim"
-        );
-
-        handle
-            .claim_approval_for_execution(id.clone(), 2_000)
-            .await
-            .expect("claim");
-
-        assert!(handle
-            .mark_approval_rejected_from_approved(
-                id.clone(),
-                "invalid payload_hash after claim".to_string(),
-                3_000,
-            )
-            .await
-            .expect("reject after claim"));
-
-        let approval = handle
-            .get_approval(id.clone())
-            .await
-            .expect("fetch approval")
-            .expect("approval exists");
-        assert_eq!(approval.status, ApprovalStatus::Rejected);
-        assert_eq!(approval.decided_at, Some(3_000));
-        assert!(approval
-            .result_json
-            .as_deref()
-            .is_some_and(|json| json.contains("invalid payload_hash after claim")));
-
-        assert!(!handle
-            .mark_approval_rejected_from_approved(id.clone(), "again".to_string(), 4_000)
-            .await
-            .expect("second transition"));
-        assert!(matches!(
-            handle.claim_approval_for_execution(id, 5_000).await,
-            Err(DbError::ApprovalNotPending { ref status, .. }) if status == "rejected"
-        ));
     }
 }

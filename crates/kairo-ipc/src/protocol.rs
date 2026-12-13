@@ -1,17 +1,11 @@
-//! NDJSON messages exchanged between CLI, shims, and the daemon.
+//! NDJSON messages exchanged between the CLI, live sessions, and the daemon.
 
 use kairo_core::{MemoryKind, RunStatus};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
 
-pub const EXEC_TOOL_MAX_SECS: u64 = 60;
-
 pub const HOOK_TIMEOUT_SECS: u64 = 15;
-
-/// Shim timeout: must cover tool + hook + transport slack.
-pub const SHIM_IPC_TIMEOUT_SECS: u64 = EXEC_TOOL_MAX_SECS + HOOK_TIMEOUT_SECS + 15;
-const _: () = assert!(SHIM_IPC_TIMEOUT_SECS > EXEC_TOOL_MAX_SECS + HOOK_TIMEOUT_SECS);
 
 pub const DEFAULT_WAIT_SECS: u64 = 60;
 
@@ -63,11 +57,6 @@ pub enum IpcRequest {
         run_token: String,
         status: RunStatus,
         summary: String,
-    },
-    ExecTool {
-        run_token: String,
-        tool: String,
-        argv: Vec<String>,
     },
 }
 
@@ -122,19 +111,6 @@ mod tests {
         let err =
             serde_json::to_string(&IpcResponse::err("bad", "failed")).expect("serialize error");
         assert_eq!(err, r#"{"status":"err","code":"bad","message":"failed"}"#);
-    }
-
-    #[test]
-    fn exec_tool_request_serializes_as_snake_case() {
-        let request = IpcRequest::ExecTool {
-            run_token: "rt_x".to_string(),
-            tool: "git".to_string(),
-            argv: vec!["status".to_string()],
-        };
-
-        let json = serde_json::to_string(&request).expect("serialize exec_tool");
-        assert!(json.contains(r#""op":"exec_tool""#));
-        assert!(json.contains(r#""tool":"git""#));
     }
 
     #[test]

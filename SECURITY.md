@@ -28,14 +28,21 @@ a fix or mitigation is available.
 
 ## Scope
 
+Kairo is an autonomy kernel for live agent sessions, built from four crates:
+`kairo-core`, `kairo-db`, `kairo-ipc`, and `kairo-cli`. It does not sandbox the
+harness: Claude Code, OpenCode, Codex, Antigravity, or any other live session
+keeps its own filesystem, network, and tool permissions. Kairo protects the
+boundaries it owns.
+
 In scope:
 
-- the `kairo` daemon, CLI, session claims, shim routing, and IPC protocol;
-- the policy engine, approvals, tool execution, and rate limits;
-- the vault, key handling, and secret injection;
-- the sandbox: environment clearing, `PATH` shims, process groups, Landlock;
-- prompt-boundary escaping and untrusted event handling;
-- budget enforcement and event/entity isolation;
+- the `kairo` daemon, CLI, database, IPC protocol, and session lifecycle;
+- the `<untrusted_event_data>` prompt boundary and event/entity isolation;
+- session claims, leases, heartbeats, run completion, and session token files;
+- workspace containment for agents;
+- operator shell exceptions: `session.wake_cmd`, hook shell targets, and
+  `triage.prefilter_cmd`;
+- triage, memory, budgets, schedules, and circuit breakers;
 - the systemd and launchd templates when used as documented.
 
 Out of scope:
@@ -43,94 +50,98 @@ Out of scope:
 - attacks requiring root or kernel compromise;
 - a malicious same-UID process with unrestricted filesystem access, except
   where Kairo claims a specific boundary;
-- vulnerabilities in third-party runners or models themselves;
+- the harness's own tools, MCP servers, plugins, or model behavior;
 - denials of service caused by operator-configured hooks, prefilter commands,
-  wake commands, or runners;
+  wake commands, or the harness;
 - physical access, stolen unlocked sessions, or compromised build machines.
 
 ## Threat model summary
 
-Kairo treats event payloads, model output, and child processes as untrusted. The
-operator's TOML configuration is trusted.
+Kairo treats event payloads, model output, child process output, wake channels,
+and stored memories as untrusted. The operator's TOML configuration is trusted.
 
 Implemented defenses include:
 
-- an escaped `<untrusted_event_data>` boundary;
-- `env_clear()` and a restricted `PATH` containing only Kairo shims and system
-  binaries;
-- no shell for tools; `hooks` shell targets, `triage.prefilter_cmd`, and
-  `session.wake_cmd` are the only operator-configured shell exceptions, each run
-  with `env_clear()`. `session.wake_cmd` substitutes only `{{agent_id}}`
-  (validated by `^[A-Za-z0-9_-]{1,64}$`) and passes event metadata through
-  environment variables and JSON on stdin; no untrusted event payload is
-  interpolated into these commands;
-- Argon2id + ChaCha20-Poly1305 vault v2 with AAD, `0600`, `flock`, permission
-  and ownership checks, and zeroization;
-- fail-closed policy evaluation across five modes, atomic per-rule rate limits,
-  and rejection of vault secrets in generic interpreters (including symlinks);
-- SHA-256 approval hashes validated before and after the atomic claim;
-- `setsid`/`killpg` process groups for every child, killed on timeout,
-  cancellation, panic, and normal exit;
-- Linux Landlock ABI V3, prepared in the parent before `fork`, with a narrow
-  filesystem policy and graceful degradation on unsupported kernels;
-- a Session-First runtime where a live session claims work with `kairo next` or
-  `kairo wait` and runs guarded tools with `kairo exec`; the active token lives
-  in `<home>/sessions/<agent_id>.token` (directory `0700`, file `0600`), is
-  removed by `kairo run finish`, and is revoked when the lease expires; the
-  sessions directory stays outside the Landlock policy of sandboxed `cli` runs;
-- ephemeral IPC run tokens held only in memory, `0600` sockets, and 1 MiB line
-  limits;
+- an escaped `<untrusted_event_data>` boundary that keeps event content as data;
+- a `0600` Unix domain socket inside a `0700` home, with a live-socket probe and
+  inode-bound cleanup;
+- session tokens written to `<home>/sessions/<agent_id>.token` (directory
+  `0700`, file `0600`, rejecting symlinks and loose permissions), removed by
+  `kairo run finish` and revoked when the lease expires;
 - `KAIRO_RUN_TOKEN` precedence over `--agent`, with `next`, `wait`, and admin
-  commands blocked while the variable is set.
+  commands blocked while the variable is set;
+- workspace containment: an agent workspace cannot contain `..`, be the home, an
+  ancestor of it, `<home>/sessions`, `<home>/agents`, or a path inside either;
+- operator shell exceptions (`session.wake_cmd`, hook shell targets, and
+  `triage.prefilter_cmd`) that run with `env_clear()`, their own process group
+  (`setsid`/`killpg`), a short timeout, and no interpolation of untrusted event
+  data (only `{{agent_id}}`, validated by `^[A-Za-z0-9_-]{1,64}$`, plus
+  metadata through environment variables and JSON on stdin);
+- `cfg:*` schedule protection: agent IPC cannot cancel them, and startup
+  reconciliation only disables orphaned rows derived from `agent.toml`, never
+  schedules created by agents or operators;
+- triage circuit breakers that cap repeated failures, defer work, and keep the
+  queue from spinning;
+- daily budgets, wakeup depth limits, and per-entity cooldowns.
 
 The full details are in [docs/security.md](docs/security.md).
 
 ## Known limits
 
-### Linux
+### Harness containment
 
-- Landlock requires a kernel with support enabled. On older kernels or kernels
-  without Landlock, filesystem confinement silently degrades.
-- The policy grants read access to `/etc` (needed by system libraries and
-  tooling). Files there remain readable according to OS permissions, and the
-  agent runs as the same service user; keep `/etc/kairo/kairo.env` at `0600` and
-  do not place additional secrets in readable files.
-- Landlock restricts filesystem access, not network access; IPC authorization
-  still depends on run tokens.
-- A child that calls `setsid` leaves the process group and cannot be reached by
-  `killpg`.
+- Kairo does not confine the live harness. Its tools, MCP servers, scripts, and
+  network access run with the permissions of the account that started it.
+- A same-UID process can read or replace session tokens, read the database, or
+  connect to the socket. File modes are not an OS boundary between processes of
+  the same user.
+- The admin gate is defense in depth. A same-UID process can unset
+  `KAIRO_RUN_TOKEN` or call the daemon directly.
 
-### macOS
+### Session tokens
 
-- There is no Landlock. The agent runs with the same UID as the daemon and can
-  read any file that UID can read. Use a dedicated user and keep `KAIRO_HOME`,
-  the vault, and the key file outside the runner's reachable tree.
-- The admin command gate is defense in depth, not a same-UID boundary. A
-  same-UID agent can unset `KAIRO_RUN_TOKEN`, connect to the socket with a forged
-  token, or read the database and vault files directly.
+- `kairo next` and `kairo wait` write
+  `<home>/sessions/<agent_id>.token` with mode `0600` inside a `0700` directory.
+  A compromised same-UID process can read the token while the run is active.
+- `kairo run finish` removes the token; an expired lease revokes it and returns
+  `lease_expired`.
+- When `KAIRO_RUN_TOKEN` is present, it always wins over `--agent`, and `next`,
+  `wait`, and admin commands are blocked. This keeps a session from switching
+  identities through a flag; it does not stop a same-UID process from clearing
+  the variable.
 
-### General
+### Wake channels
 
-- The admin gate can be bypassed by a same-UID process that clears the
-  environment; it is not an OS sandbox.
-- Vault passphrases supplied through `KAIRO_VAULT_PASSPHRASE` are visible to
-  same-UID processes that can inspect the daemon environment. Prefer
-  `KAIRO_VAULT_KEY_FILE` with a private file in production.
-- `hooks` shell targets, `triage.prefilter_cmd`, and `session.wake_cmd` execute
-  operator-provided shell commands; they must never be derived from event
-  content.
-- A same-UID process can read `<home>/sessions/<agent_id>.token` despite `0600`;
-  file permissions are not a boundary against the session's own user.
-- Windows is not supported.
+- `session.wake_cmd` inherits the trust boundary of the channel it uses (`tmux`,
+  Maestri, a terminal multiplexer, or a webhook). A channel that executes
+  arbitrary input turns a wake into a shell entry point.
+- The wake command is fired only when a triaged event is ready, the agent is not
+  paused, no session run is active, and the cooldown has elapsed. It does not
+  claim the event; the woken session calls `kairo next`.
+
+### Schedules and budgets
+
+- Cron expressions are evaluated in UTC. Budgets, cooldowns, and circuit
+  breakers use the local clock and process wall time.
+- Only schedules derived from `agent.toml` are reconciled at startup. Schedules
+  created with `kairo schedule add` remain until cancelled or fired.
+
+### Platforms
+
+- Linux and macOS are supported. Windows is not supported.
+- Kairo provides no filesystem or network sandbox for the harness on either
+  platform.
 
 ## Secure deployment checklist
 
 - Run the daemon as a dedicated unprivileged user.
-- Keep the vault key outside `KAIRO_HOME` (`0600`, owned by the service user).
-- Keep runner credentials in `/etc/kairo/kairo.env` (`0600`) on Linux.
-- Use kernel and container settings that expose Landlock on Linux.
-- Keep `KAIRO_HOME` outside the agent workspace and outside the runner's home on
-  macOS.
-- Review every `tools`, `policy`, `hooks`, `triage.prefilter_cmd`, and
-  `session.wake_cmd` entry before deployment.
-- Back up the database and vault, and test restores.
+- Keep `KAIRO_HOME` at `0700`, outside the agent workspace, and back up the
+  database.
+- Run live sessions under an account that cannot read the daemon home when you
+  need isolation from the harness.
+- Keep LLM API keys in the harness environment or in a `0600` environment file;
+  Kairo does not store model credentials.
+- Review every `session.wake_cmd`, hook, and `triage.prefilter_cmd` entry before
+  deployment; never derive them from event content.
+- Keep the sessions directory private and remove stale tokens after abnormal
+  session shutdowns.

@@ -1,10 +1,10 @@
 //! Process-group isolation: `setsid` in the child and `killpg` on cancellation.
 //!
 //! Without this, killing the immediate process leaves grandchildren (for example
-//! `sh -c 'sleep 30 &'`) alive after the run ends. With its own group and the
-//! drop guard, the whole tree dies on timeout, lease loss, or panic. The group is
-//! also killed when the leader exits normally, so no grandchild survives the run
-//! or keeps the output pipes open.
+//! `sh -c 'sleep 30 &'`) alive after the command ends. With its own group and the
+//! drop guard, the whole tree dies on timeout, cancellation, or panic. The group
+//! is also killed when the leader exits normally, so no grandchild survives the
+//! command or keeps the output pipes open.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,10 +13,8 @@ use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
-use crate::landlock_fs::{prepare_landlock, LandlockPolicy};
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChildWaitOutput {
+pub struct ChildProcessOutput {
     pub exit_code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -24,48 +22,22 @@ pub struct ChildWaitOutput {
 }
 
 pub fn configure_process_group(cmd: &mut Command) {
-    let _ = configure_sandboxed_child(cmd, None);
-}
-
-/// Configures `setsid` and, on Linux, restricts the child with the Landlock policy.
-///
-/// The Landlock ruleset is built **in the parent process**, before `fork`; the
-/// child `pre_exec` runs only `setsid` and `restrict_self`.
-pub fn configure_sandboxed_child(
-    cmd: &mut Command,
-    landlock: Option<LandlockPolicy>,
-) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        let prepared = match landlock {
-            Some(policy) => Some(prepare_landlock(&policy)?),
-            None => None,
-        };
-        let mut prepared = prepared;
-
-        // `pre_exec` runs between `fork` and `exec`, where only async-signal-safe
-        // calls are allowed. `setsid` is a syscall and `restrict_self` runs only
-        // `prctl(PR_SET_NO_NEW_PRIVS)` + `landlock_restrict_self`; the ruleset,
-        // paths, and masks were already prepared in the parent before the fork.
-        // SAFETY: the closure allocates no memory, opens no paths, does not touch
-        // the shared heap, and does not use the Tokio runtime.
+        // SAFETY: the closure is async-signal-safe: `setsid` is a syscall, it
+        // allocates no memory, opens no paths, and does not use the Tokio runtime.
         unsafe {
-            cmd.pre_exec(move || {
+            cmd.pre_exec(|| {
                 nix::unistd::setsid()
                     .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
-                if let Some(prepared) = prepared.take() {
-                    prepared.restrict_self()?;
-                }
                 Ok(())
             });
         }
-        Ok(())
     }
 
     #[cfg(not(unix))]
     {
-        let _ = (cmd, landlock);
-        Ok(())
+        let _ = cmd;
     }
 }
 
@@ -124,13 +96,13 @@ impl Drop for KillProcessGroupOnDrop {
 /// Waits for the leader and always kills the process group at the end.
 ///
 /// stdout/stderr pipes are read in concurrent tasks so a background grandchild
-/// cannot block run completion by holding the pipe. On success the group is
-/// killed as soon as the leader exits; on timeout it is killed and the output is
+/// cannot block completion by holding the pipe. On success the group is killed
+/// as soon as the leader exits; on timeout it is killed and the output is
 /// discarded.
 pub async fn wait_child_killing_group(
     mut child: Child,
     timeout: Duration,
-) -> std::io::Result<ChildWaitOutput> {
+) -> std::io::Result<ChildProcessOutput> {
     let pid = child.id();
     let guard = KillProcessGroupOnDrop::new(pid);
     let stdout_task = spawn_reader(child.stdout.take());
@@ -144,7 +116,7 @@ pub async fn wait_child_killing_group(
             drop(guard);
             let stdout = collect_reader(stdout_task).await;
             let stderr = collect_reader(stderr_task).await;
-            Ok(ChildWaitOutput {
+            Ok(ChildProcessOutput {
                 exit_code: status.code(),
                 stdout,
                 stderr,
@@ -156,7 +128,7 @@ pub async fn wait_child_killing_group(
             let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
             abort_reader(stdout_task);
             abort_reader(stderr_task);
-            Ok(ChildWaitOutput {
+            Ok(ChildProcessOutput {
                 exit_code: None,
                 stdout: Vec::new(),
                 stderr: Vec::new(),

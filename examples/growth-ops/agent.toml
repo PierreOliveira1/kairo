@@ -1,15 +1,8 @@
 [agent]
 id = "growth-ops"
-mode = "supervised"
+mode = "active"
 workspace = "workspaces/growth-ops"
 skills = ["skills/core-always-on.md", "skills/growth-ops.md"]
-
-[budget]
-max_usd_per_run = 2.0
-max_usd_per_day = 20.0
-max_wakeups_chain = 3
-timeout_secs = 600
-cooldown_secs = 30
 
 [session]
 delivery = "pull"
@@ -19,11 +12,14 @@ delivery = "pull"
 wake_cooldown_secs = 10
 lease_secs = 300
 
-# Optional: only for delivery = "cli" (daemon runs an isolated CLI session).
-# [runner]
-# default = "claude"
-# fallback = "opencode"
-# max_turns = 20
+[budget]
+max_usd_per_day = 10.0
+max_wakeups_chain = 3
+cooldown_secs = 30
+
+[triage]
+enabled = true
+model = "openai/gpt-4.1-mini"
 
 # Proactive pulse: the daemon syncs this entry at startup.
 [[schedules]]
@@ -32,45 +28,8 @@ cron = "0 13 * * 1-5"
 event_type = "proactive_check"
 reason = "Review stalled leads and open campaigns"
 
-[triage]
-runner = "cheap"
-model = "gpt-4.1-mini"
-
 [hooks]
-on_approval_needed = "https://ops.example.com/kairo/approval-needed"
 on_escalation = "https://ops.example.com/kairo/escalation"
 on_budget_exceeded = "https://ops.example.com/kairo/budget-exceeded"
 on_run_failed = "https://ops.example.com/kairo/run-failed"
 on_digest_ready = "https://ops.example.com/kairo/digest"
-
-[tools.crm]
-real_bin = "/usr/local/bin/crm"
-env_from_vault = ["CRM_API_TOKEN"]
-allow_interpreter = false
-
-[tools.git]
-real_bin = "/usr/bin/git"
-
-[[policy]]
-cmd = "crm contacts search *"
-effect = "allow"
-read_only = true
-
-[[policy]]
-cmd = "crm notes add *"
-effect = "ask"
-rate_limit = "20/hour"
-
-[[policy]]
-cmd = "crm campaigns update *"
-effect = "ask"
-rate_limit = "10/hour"
-
-[[policy]]
-cmd = "git status *"
-effect = "allow"
-read_only = true
-
-[[policy]]
-cmd = "git push *"
-effect = "deny"

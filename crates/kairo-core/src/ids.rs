@@ -22,14 +22,6 @@ pub fn new_schedule_id() -> String {
     prefixed("sch_")
 }
 
-pub fn new_approval_id() -> String {
-    prefixed("apr_")
-}
-
-pub fn new_audit_id() -> String {
-    prefixed("aud_")
-}
-
 pub fn new_run_token() -> String {
     format!("rt_{}{}", Ulid::new(), Ulid::new())
 }
@@ -59,12 +51,6 @@ mod tests {
 
         let schedules: Vec<String> = (0..64).map(|_| new_schedule_id()).collect();
         assert_unique("sch_", &schedules);
-
-        let approvals: Vec<String> = (0..64).map(|_| new_approval_id()).collect();
-        assert_unique("apr_", &approvals);
-
-        let audits: Vec<String> = (0..64).map(|_| new_audit_id()).collect();
-        assert_unique("aud_", &audits);
     }
 
     #[test]

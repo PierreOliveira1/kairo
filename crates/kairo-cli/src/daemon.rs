@@ -1,4 +1,4 @@
-//! Daemon loop: event claims, concurrent execution, and lease heartbeats.
+//! Session-First daemon: triage, ready notifications, and push wake.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -7,15 +7,12 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use kairo_core::{
-    load_all_agents, load_global_config, load_runners_config, new_run_token, next_cron_epoch_ms,
-    now_epoch_ms, utc_start_of_day_ms, AgentConfig, AgentMode, AgentRunnerConfig,
-    AgentScheduleConfig, EventStatus, GlobalConfig, KairoPaths, RunCompletion, RunStatus,
-    RunnerSpec, RunnersConfig, SessionDelivery,
+    load_all_agents, load_global_config, next_cron_epoch_ms, now_epoch_ms, utc_start_of_day_ms,
+    AgentConfig, AgentMode, AgentScheduleConfig, EventStatus, GlobalConfig, KairoPaths,
+    RunCompletion, RunStatus, SessionDelivery,
 };
 use kairo_db::{ClaimedEvent, ConfigScheduleSync, DbError, DbHandle};
 use kairo_ipc::IpcServer;
-use kairo_runners::{execute_cli_runner, RunOutput, RunRequest};
-use kairo_sandbox::{LandlockPolicy, RunSandbox};
 use serde_json::json;
 use tokio::sync::{watch, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -23,8 +20,7 @@ use tracing::Instrument;
 
 use crate::hooks::{dispatch_hook_best_effort, HookEvent};
 use crate::hygiene::run_memory_hygiene;
-use crate::ipc_handler::{ActiveRunRegistry, ActiveRunState, DaemonIpcHandler, RevokeTokenOnDrop};
-use crate::prompt;
+use crate::ipc_handler::{ActiveRunRegistry, DaemonIpcHandler};
 use crate::session;
 use crate::triage::{run_triage, TriageOutcome};
 
@@ -43,10 +39,8 @@ pub struct Daemon {
     paths: KairoPaths,
     db: DbHandle,
     global: GlobalConfig,
-    runners: RunnersConfig,
     agents: HashMap<String, AgentConfig>,
     registry: ActiveRunRegistry,
-    kairo_bin: PathBuf,
     ready_notify: Arc<Notify>,
     last_wake_at: Arc<Mutex<HashMap<String, i64>>>,
     in_flight_wakes: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
@@ -60,8 +54,6 @@ impl Daemon {
 
         let global = load_global_config(&paths.config_file())
             .with_context(|| format!("load {}", paths.config_file().display()))?;
-        let runners = load_runners_config(&paths.runners_file())
-            .with_context(|| format!("load {}", paths.runners_file().display()))?;
         let agent_list = load_all_agents(&paths.agents_dir()).context("load agents")?;
 
         let mut agents = HashMap::new();
@@ -75,25 +67,17 @@ impl Daemon {
         let db = DbHandle::open(&paths.db_file())
             .await
             .context("open the Kairo database")?;
-        let kairo_bin = default_kairo_bin()?;
 
         Ok(Self {
             paths,
             db,
             global,
-            runners,
             agents,
             registry: ActiveRunRegistry::default(),
-            kairo_bin,
             ready_notify: Arc::new(Notify::new()),
             last_wake_at: Arc::new(Mutex::new(HashMap::new())),
             in_flight_wakes: Arc::new(Mutex::new(HashMap::new())),
         })
-    }
-
-    pub fn with_kairo_bin(mut self, bin: PathBuf) -> Self {
-        self.kairo_bin = bin;
-        self
     }
 
     pub async fn run_once(&self) -> anyhow::Result<usize> {
@@ -116,7 +100,6 @@ impl Daemon {
         let context = Arc::new(self.execution_context());
         let semaphore = Arc::new(Semaphore::new(self.max_concurrency()));
         let paused_agents = self.paused_agents().await?;
-        let runner_by_agent = self.runner_by_agent();
         let mut workers = JoinSet::new();
         let mut executed = 0;
 
@@ -132,7 +115,7 @@ impl Daemon {
                     now_epoch_ms(),
                     lease_millis(&self.global),
                     paused_agents.clone(),
-                    runner_by_agent.clone(),
+                    HashMap::new(),
                 )
                 .await
                 .context("claim event")?;
@@ -144,13 +127,13 @@ impl Daemon {
             let _ = workers.spawn(run_claimed(Arc::clone(&context), claimed, permit));
         }
 
-        self.wake_ready_agents(&paused_agents).await;
-
         while let Some(result) = workers.join_next().await {
             if let Err(error) = result {
                 tracing::error!(%error, "daemon worker failed");
             }
         }
+
+        self.wake_ready_agents(&paused_agents).await;
         self.drain_in_flight_wakes().await;
 
         Ok(executed)
@@ -166,7 +149,6 @@ impl Daemon {
             self.registry.clone(),
             self.paths.clone(),
             Arc::new(self.agents.clone()),
-            self.global.daemon.max_tool_output_bytes,
             Arc::clone(&self.ready_notify),
             shutdown_rx.clone(),
         ));
@@ -238,7 +220,6 @@ impl Daemon {
                                 self.paths.clone(),
                                 self.db.clone(),
                                 self.global.clone(),
-                                self.runners.clone(),
                                 Arc::new(self.agents.clone()),
                                 paused.clone(),
                             )));
@@ -250,8 +231,6 @@ impl Daemon {
             }
 
             if let Some(paused_agents) = paused_agents {
-                let runner_by_agent = self.runner_by_agent();
-
                 loop {
                     let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
                         break;
@@ -263,7 +242,7 @@ impl Daemon {
                             now_epoch_ms(),
                             lease_millis(&self.global),
                             paused_agents.clone(),
-                            runner_by_agent.clone(),
+                            HashMap::new(),
                         )
                         .await
                     {
@@ -364,10 +343,8 @@ impl Daemon {
             paths: self.paths.clone(),
             db: self.db.clone(),
             global: self.global.clone(),
-            runners: self.runners.clone(),
             agents: Arc::new(self.agents.clone()),
             registry: self.registry.clone(),
-            kairo_bin: self.kairo_bin.clone(),
             ready_notify: Arc::clone(&self.ready_notify),
             last_wake_at: Arc::clone(&self.last_wake_at),
             in_flight_wakes: Arc::clone(&self.in_flight_wakes),
@@ -408,13 +385,6 @@ impl Daemon {
             }
         }
         Ok(paused)
-    }
-
-    fn runner_by_agent(&self) -> HashMap<String, String> {
-        self.agents
-            .iter()
-            .map(|(agent_id, config)| (agent_id.clone(), runner_name_for_agent(config)))
-            .collect()
     }
 
     fn max_concurrency(&self) -> usize {
@@ -472,10 +442,8 @@ struct ExecutionContext {
     paths: KairoPaths,
     db: DbHandle,
     global: GlobalConfig,
-    runners: RunnersConfig,
     agents: Arc<HashMap<String, AgentConfig>>,
     registry: ActiveRunRegistry,
-    kairo_bin: PathBuf,
     ready_notify: Arc<Notify>,
     last_wake_at: Arc<Mutex<HashMap<String, i64>>>,
     in_flight_wakes: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
@@ -485,7 +453,7 @@ impl ExecutionContext {
     async fn execute(&self, claimed: ClaimedEvent) -> anyhow::Result<()> {
         let run_id = claimed.run_id.clone();
         let agent_id = claimed.event.agent_id.clone();
-        let span = tracing::info_span!("kairo_run", run_id = %run_id, agent_id = %agent_id);
+        let span = tracing::info_span!("kairo_triage", run_id = %run_id, agent_id = %agent_id);
         self.execute_inner(claimed).instrument(span).await
     }
 
@@ -502,25 +470,6 @@ impl ExecutionContext {
                 .fail_run(&run_id, &event.id, &lock_key, None, message)
                 .await;
         };
-
-        let run_token = new_run_token();
-        self.registry.register(
-            run_token.clone(),
-            ActiveRunState {
-                run_id: run_id.clone(),
-                agent_id: event.agent_id.clone(),
-                entity_id: event.entity_id.clone(),
-                wakeup_depth: event.wakeup_depth,
-                max_wakeups_chain: agent.budget.max_wakeups_chain,
-                finish_handoff: None,
-                is_session: false,
-                event_id: Some(event.id.clone()),
-                lock_key: Some(lock_key.clone()),
-                lease_ms: lease_millis(&self.global),
-                leased_until: 0,
-            },
-        );
-        let _token_guard = RevokeTokenOnDrop::new(self.registry.clone(), run_token.clone());
 
         if event.wakeup_depth > i64::from(agent.budget.max_wakeups_chain) {
             let message = format!(
@@ -647,9 +596,8 @@ impl ExecutionContext {
 
         let triage_outcome = tokio::select! {
             result = run_triage(
-                &self.paths,
                 &self.db,
-                &self.runners,
+                &self.global,
                 agent,
                 &event,
                 &workspace,
@@ -660,8 +608,6 @@ impl ExecutionContext {
             }
         };
 
-        let delivery = agent.effective_delivery();
-        let mut suggested_runner: Option<String> = None;
         match triage_outcome {
             Some(TriageOutcome::Ignore { reason }) => {
                 let completion = completion_for_triage(
@@ -705,211 +651,45 @@ impl ExecutionContext {
                     .await?;
                 return Ok(());
             }
-            Some(TriageOutcome::Escalate {
-                runner_name: suggested,
-                ..
-            }) => {
-                suggested_runner = Some(suggested);
+            Some(TriageOutcome::Escalate { reason }) => {
+                tracing::debug!(%run_id, %reason, "event ready for the live session");
             }
             None => {}
         }
 
-        if delivery != SessionDelivery::Cli {
-            match self
-                .db
-                .mark_event_ready_for_session(
-                    run_id.clone(),
-                    event.id.clone(),
-                    lock_key.clone(),
-                    now_epoch_ms(),
-                    "ready for session".to_string(),
-                )
-                .await
-            {
-                Ok(()) => {}
-                Err(DbError::LeaseLost { run_id }) => {
-                    tracing::warn!(%run_id, "lease lost while marking the event ready");
-                }
-                Err(error) => {
-                    return Err(anyhow::Error::new(error)).context("mark event ready for session");
-                }
-            }
-
-            self.ready_notify.notify_waiters();
-
-            if delivery == SessionDelivery::Wake {
-                maybe_wake_agent(
-                    &self.paths,
-                    &self.db,
-                    &self.registry,
-                    &self.last_wake_at,
-                    &self.in_flight_wakes,
-                    &event.agent_id,
-                    agent,
-                    now_epoch_ms(),
-                )
-                .await;
-            }
-
-            return Ok(());
-        }
-
-        let Some(runner_cfg) = agent.runner.as_ref() else {
-            let message = "session delivery cli requires a [runner] block".to_string();
-            return self
-                .fail_run(&run_id, &event.id, &lock_key, Some(agent), message)
-                .await;
-        };
-        let runner_name = suggested_runner
-            .as_deref()
-            .map(|suggested| authorized_runner_name(runner_cfg, suggested))
-            .unwrap_or_else(|| runner_cfg.default.clone());
-
-        let Some(RunnerSpec::Cli {
-            command,
-            args,
-            usage_parser,
-            env_passthrough,
-        }) = self.runners.runners.get(&runner_name)
-        else {
-            let message = format!("runner '{runner_name}' was not found or is not a cli runner");
-            return self
-                .fail_run(&run_id, &event.id, &lock_key, Some(agent), message)
-                .await;
-        };
-
-        let runner_command = match RunSandbox::resolve_command_path(command) {
-            Ok(path) => path,
-            Err(error) => {
-                let message = format!("runner '{runner_name}' was not found: {error}");
-                return self
-                    .fail_run(&run_id, &event.id, &lock_key, Some(agent), message)
-                    .await;
-            }
-        };
-        let Some(runner_command) = runner_command.to_str() else {
-            let message = format!("runner path '{runner_name}' is not UTF-8");
-            return self
-                .fail_run(&run_id, &event.id, &lock_key, Some(agent), message)
-                .await;
-        };
-
-        let tool_names: Vec<String> = agent.tools.keys().cloned().collect();
-        let sandbox = match RunSandbox::prepare(
-            &self.paths.run_tmp_dir(&run_id),
-            &self.kairo_bin,
-            &tool_names,
-            &workspace,
-        ) {
-            Ok(sandbox) => sandbox,
-            Err(error) => {
-                let message = format!("failed to prepare the run sandbox: {error}");
-                return self
-                    .fail_run(&run_id, &event.id, &lock_key, Some(agent), message)
-                    .await;
-            }
-        };
-
-        let recent_memories = match self
+        match self
             .db
-            .recent_memories(
-                event.agent_id.clone(),
-                event.entity_id.clone(),
-                5,
+            .mark_event_ready_for_session(
+                run_id.clone(),
+                event.id.clone(),
+                lock_key.clone(),
                 now_epoch_ms(),
+                "ready for session".to_string(),
             )
             .await
         {
-            Ok(memories) => memories,
-            Err(error) => {
-                tracing::warn!(%error, %run_id, "failed to load recent memories");
-                Vec::new()
-            }
-        };
-
-        let landlock_policy = LandlockPolicy::for_agent(
-            &workspace,
-            sandbox.run_tmp_dir(),
-            &landlock_extra_read_paths(&self.paths, agent, runner_command, &self.kairo_bin),
-        );
-
-        let request = RunRequest {
-            run_id: run_id.clone(),
-            agent_id: event.agent_id.clone(),
-            prompt: prompt::build_run_prompt(&self.paths, agent, &event, &recent_memories),
-            working_dir: workspace,
-            env: sandbox.build_agent_env(
-                &event.agent_id,
-                &run_id,
-                &run_token,
-                &self.paths.socket_file(),
-            ),
-            env_clear: true,
-            max_turns: runner_cfg.max_turns,
-            timeout_secs: agent.budget.timeout_secs,
-            landlock_policy: Some(landlock_policy),
-        };
-
-        let output = tokio::select! {
-            result = execute_cli_runner(runner_command, args, *usage_parser, env_passthrough, &request) => {
-                heartbeat.abort();
-                let _ = heartbeat.await;
-                result
-            }
-            _ = &mut heartbeat => {
-                tracing::warn!(%run_id, "lease lost during execution; aborting runner");
+            Ok(()) => {}
+            Err(DbError::LeaseLost { run_id }) => {
+                tracing::warn!(%run_id, "lease lost while marking the event ready");
                 return Ok(());
             }
-        };
-
-        let output = match output {
-            Ok(output) => output,
             Err(error) => {
-                let message = format!("runner failed: {error}");
-                return self
-                    .fail_run(&run_id, &event.id, &lock_key, Some(agent), message)
-                    .await;
-            }
-        };
-
-        let handoff = self
-            .registry
-            .revoke(&run_token)
-            .and_then(|state| state.finish_handoff);
-
-        let mut completion = completion_from_output(&output, now_epoch_ms());
-        if !output.timed_out && output.exit_code == Some(0) {
-            if let Some(handoff) = handoff {
-                completion.status = handoff.status;
-                completion.summary = Some(handoff.summary);
-                completion.event_status = EventStatus::Done;
+                return Err(anyhow::Error::new(error)).context("mark event ready for session");
             }
         }
 
-        let hooks_run_id = run_id.clone();
-        let hook_completion = completion.clone();
-        self.persist_completion(run_id, Some(event.id), lock_key, completion)
-            .await?;
-        self.dispatch_lifecycle_hooks(agent, &event.agent_id, &hooks_run_id, &hook_completion)
-            .await;
+        self.ready_notify.notify_waiters();
 
-        if output.usage.cost_usd > agent.budget.max_usd_per_run {
-            tracing::warn!(
-                run_id = %hooks_run_id,
-                cost_usd = output.usage.cost_usd,
-                limit_usd = agent.budget.max_usd_per_run,
-                "run exceeded the per-run budget"
-            );
-            dispatch_hook_best_effort(
-                agent.hooks.on_budget_exceeded.as_deref(),
-                HookEvent::BudgetExceeded,
-                json!({
-                    "agent_id": &event.agent_id,
-                    "run_id": &hooks_run_id,
-                    "scope": "per_run",
-                    "cost_usd": output.usage.cost_usd,
-                    "limit_usd": agent.budget.max_usd_per_run,
-                }),
+        if agent.effective_delivery() == SessionDelivery::Wake {
+            maybe_wake_agent(
+                &self.paths,
+                &self.db,
+                &self.registry,
+                &self.last_wake_at,
+                &self.in_flight_wakes,
+                &event.agent_id,
+                agent,
+                now_epoch_ms(),
             )
             .await;
         }
@@ -1037,6 +817,7 @@ impl ExecutionContext {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_claimed(
     context: Arc<ExecutionContext>,
     claimed: ClaimedEvent,
@@ -1141,7 +922,6 @@ async fn run_hygiene_cycle(
     paths: KairoPaths,
     db: DbHandle,
     global: GlobalConfig,
-    runners: RunnersConfig,
     agents: Arc<HashMap<String, AgentConfig>>,
     paused: HashSet<String>,
 ) {
@@ -1153,7 +933,7 @@ async fn run_hygiene_cycle(
     active.sort_by(|left, right| left.agent.id.cmp(&right.agent.id));
 
     for agent in active {
-        match run_memory_hygiene(&paths, &db, &global, &runners, agent, now_ms).await {
+        match run_memory_hygiene(&paths, &db, &global, agent, now_ms).await {
             Ok(report) => tracing::info!(
                 agent_id = %report.agent_id,
                 expired = report.expired_archived,
@@ -1247,93 +1027,6 @@ fn config_schedule_payload(schedule: &AgentScheduleConfig) -> anyhow::Result<Str
     }
 }
 
-fn runner_name_for_agent(config: &AgentConfig) -> String {
-    config
-        .runner
-        .as_ref()
-        .map(|runner| runner.default.clone())
-        .unwrap_or_else(|| "session".to_string())
-}
-
-fn authorized_runner_name(runner: &AgentRunnerConfig, suggested: &str) -> String {
-    if suggested == runner.default || runner.fallback.as_deref() == Some(suggested) {
-        suggested.to_string()
-    } else {
-        tracing::warn!(
-            runner = %suggested,
-            default = %runner.default,
-            "runner suggested by triage is not authorized; using the agent default"
-        );
-        runner.default.clone()
-    }
-}
-
-fn completion_from_output(output: &RunOutput, finished_at: i64) -> RunCompletion {
-    let (status, event_status, summary, error_text) = if output.timed_out {
-        (
-            RunStatus::Timeout,
-            EventStatus::Failed,
-            None,
-            Some(if output.stderr.trim().is_empty() {
-                "timeout".to_string()
-            } else {
-                output.stderr.trim().to_string()
-            }),
-        )
-    } else if output.exit_code == Some(0) {
-        (
-            RunStatus::Done,
-            EventStatus::Done,
-            clean_summary(&output.stdout),
-            None,
-        )
-    } else {
-        (
-            RunStatus::Failed,
-            EventStatus::Failed,
-            None,
-            Some(failure_text(output)),
-        )
-    };
-
-    RunCompletion {
-        status,
-        event_status,
-        tokens_in: output.usage.tokens_in,
-        tokens_cached: output.usage.tokens_cached,
-        tokens_out: output.usage.tokens_out,
-        cost_usd: output.usage.cost_usd,
-        summary,
-        error_text,
-        finished_at,
-    }
-}
-
-fn clean_summary(stdout: &str) -> Option<String> {
-    let normalized = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        None
-    } else {
-        Some(normalized.chars().take(300).collect())
-    }
-}
-
-fn failure_text(output: &RunOutput) -> String {
-    let stderr = output.stderr.trim();
-    if stderr.is_empty() {
-        format!("runner exited with code {:?}", output.exit_code)
-    } else {
-        stderr.to_string()
-    }
-}
-
-fn default_kairo_bin() -> anyhow::Result<PathBuf> {
-    if let Some(bin) = std::env::var_os("KAIRO_BIN").filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(bin));
-    }
-    std::env::current_exe().context("resolve the current Kairo binary")
-}
-
 pub(crate) fn resolve_workspace(home: &Path, workspace: &Path) -> PathBuf {
     if workspace.is_absolute() {
         workspace.to_path_buf()
@@ -1342,46 +1035,8 @@ pub(crate) fn resolve_workspace(home: &Path, workspace: &Path) -> PathBuf {
     }
 }
 
-/// Directories and files the agent must read beyond `/usr`/`/bin`: runner and
-/// Kairo binaries, the home skills directory, and each agent skill resolved by
-/// the same rule as the prompt catalog.
-fn landlock_extra_read_paths(
-    paths: &KairoPaths,
-    agent: &AgentConfig,
-    runner_command: &str,
-    kairo_bin: &Path,
-) -> Vec<PathBuf> {
-    let mut extra = Vec::new();
-    for candidate in [Path::new(runner_command), kairo_bin] {
-        if let Some(parent) = candidate.parent() {
-            extra.push(parent.to_path_buf());
-        }
-        if let Ok(canonical) = std::fs::canonicalize(candidate) {
-            if let Some(parent) = canonical.parent() {
-                extra.push(parent.to_path_buf());
-            }
-        }
-    }
-
-    // Never the whole home: only the skills directory and the agent skills.
-    extra.push(paths.skills_dir());
-    for skill in &agent.agent.skills {
-        if skill.is_absolute() {
-            extra.push(skill.clone());
-        } else {
-            extra.push(paths.home().join(skill));
-        }
-    }
-
-    extra
-}
-
 /// True when the workspace overlaps the Kairo home, sessions, or agents.
-///
-/// The workspace is writable under Landlock, so accepting the home (or a
-/// parent) would expose `kairo.db`, `vault.enc`, and the key file; accepting
-/// sessions or agents would expose session tokens and agent definitions.
-fn workspace_exposes_kairo_internals(workspace: &Path, paths: &KairoPaths) -> bool {
+pub(crate) fn workspace_exposes_kairo_internals(workspace: &Path, paths: &KairoPaths) -> bool {
     let workspace = resolve_for_containment(workspace);
     let home = resolve_for_containment(paths.home());
     let sessions = resolve_for_containment(&paths.sessions_dir());
@@ -1392,9 +1047,6 @@ fn workspace_exposes_kairo_internals(workspace: &Path, paths: &KairoPaths) -> bo
         || workspace.starts_with(&agents)
 }
 
-/// Canonicalizes `path` (resolving symlinks and `..`) or, when the leaf does
-/// not exist yet, canonicalizes the deepest existing ancestor and lexically
-/// normalizes the remaining components.
 fn resolve_for_containment(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     if let Ok(canonical) = std::fs::canonicalize(&absolute) {
@@ -1468,36 +1120,6 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kairo_core::{AgentIdentityConfig, BudgetConfig, HooksConfig};
-
-    fn agent_with_skills(skills: Vec<PathBuf>) -> AgentConfig {
-        AgentConfig {
-            agent: AgentIdentityConfig {
-                id: "agent-a".to_string(),
-                mode: AgentMode::Supervised,
-                workspace: PathBuf::from("workspaces/agent-a"),
-                skills,
-            },
-            budget: BudgetConfig {
-                max_usd_per_run: 1.0,
-                max_usd_per_day: 5.0,
-                max_wakeups_chain: 3,
-                timeout_secs: 60,
-                cooldown_secs: 0,
-            },
-            triage: None,
-            session: None,
-            runner: Some(AgentRunnerConfig {
-                default: "mock".to_string(),
-                fallback: None,
-                max_turns: 5,
-            }),
-            tools: HashMap::new(),
-            policy: Vec::new(),
-            hooks: HooksConfig::default(),
-            schedules: Vec::new(),
-        }
-    }
 
     #[test]
     fn workspace_cannot_overlap_home_sessions_or_agents() {
@@ -1550,34 +1172,6 @@ mod tests {
     }
 
     #[test]
-    fn landlock_reads_skills_but_never_the_whole_home() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let paths = KairoPaths::from_home(dir.path().join("h"));
-        std::fs::create_dir_all(paths.skills_dir()).expect("create home skills");
-
-        let external_skill = dir.path().join("external/skill.md");
-        let agent = agent_with_skills(vec![
-            PathBuf::from("skills/growth-ops.md"),
-            external_skill.clone(),
-        ]);
-
-        let extras = landlock_extra_read_paths(
-            &paths,
-            &agent,
-            "/usr/local/bin/runner",
-            Path::new("/usr/local/bin/kairo"),
-        );
-
-        assert!(extras.contains(&paths.skills_dir()));
-        assert!(extras.contains(&paths.home().join("skills/growth-ops.md")));
-        assert!(extras.contains(&external_skill));
-        assert!(
-            !extras.contains(&paths.home().to_path_buf()),
-            "the whole home must never be exposed to the agent"
-        );
-    }
-
-    #[test]
     fn config_schedule_payload_merges_reason_into_objects() {
         let schedule = |payload_json: Option<&str>, reason: Option<&str>| AgentScheduleConfig {
             id: "pulse".to_string(),
@@ -1612,20 +1206,5 @@ mod tests {
                 .expect("array payload"),
             r#"["a","b"]"#
         );
-    }
-
-    #[test]
-    fn runner_name_falls_back_to_session_for_pull_agents() {
-        let mut config = agent_with_skills(Vec::new());
-        config.runner = None;
-        config.session = Some(kairo_core::SessionConfig::default());
-        assert_eq!(runner_name_for_agent(&config), "session");
-
-        config.runner = Some(AgentRunnerConfig {
-            default: "mock".to_string(),
-            fallback: None,
-            max_turns: 5,
-        });
-        assert_eq!(runner_name_for_agent(&config), "mock");
     }
 }

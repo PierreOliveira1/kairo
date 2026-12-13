@@ -19,11 +19,12 @@ Describe the behavior changed and why.
 - [ ] I ran `cargo clippy -j 1 --workspace --all-targets -- -D warnings`.
 - [ ] I ran `cargo test -j 1 --workspace -- --test-threads=1`.
 - [ ] I added or updated tests for the behavior change.
-- [ ] I updated documentation for CLI, configuration, exit codes, or security
-      boundary changes.
-- [ ] I did not include secrets, credentials, private keys, or vault data.
+- [ ] I updated documentation for CLI, configuration, events, schedules, wake
+      delivery, memory, triage, hygiene, or IPC changes.
+- [ ] I did not include secrets, credentials, private keys, or private data.
 - [ ] I reviewed the change for shell execution, path traversal, IPC
       authorization, and trust-boundary impact.
+- [ ] I kept harness tools and credentials outside the kernel boundary.
 
 ## Related issues
 

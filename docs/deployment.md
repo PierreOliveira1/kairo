@@ -24,10 +24,11 @@ sudo install -m 0755 target/release/kairo /usr/local/bin/kairo
 
 The unit in this repository uses `/usr/local/bin/kairo daemon start`.
 
-### 3. Configure secrets
+### 3. Configure the environment
 
-Runner CLI credentials (`env_passthrough`, for example `ANTHROPIC_API_KEY`) are
-read from the daemon environment. Put them in `/etc/kairo/kairo.env`:
+Model access for Kairo's optional triage and memory hygiene is read from the
+daemon environment. Put only the variables the daemon needs in
+`/etc/kairo/kairo.env`:
 
 ```bash
 sudo install -m 0600 -o kairo -g kairo /dev/null /etc/kairo/kairo.env
@@ -35,23 +36,14 @@ sudoedit /etc/kairo/kairo.env
 ```
 
 ```dotenv
-ANTHROPIC_API_KEY=replace-me
+OPENAI_API_KEY=replace-me
 ```
+
+`[llm].api_key_env` in `/var/lib/kairo/config.toml` must name this variable
+(for example `OPENAI_API_KEY`) and must not start with `KAIRO_`.
 
 Keep the file `0600`. It is loaded by
 `EnvironmentFile=-/etc/kairo/kairo.env`; the leading `-` makes the file optional.
-
-The vault passphrase should come from `/etc/kairo/vault.key`, outside
-`KAIRO_HOME`:
-
-```bash
-sudo install -m 0600 -o kairo -g kairo /dev/null /etc/kairo/vault.key
-sudo sh -c 'printf "%s\n" "your-strong-passphrase" > /etc/kairo/vault.key'
-```
-
-`KAIRO_VAULT_KEY_FILE=/etc/kairo/vault.key` is already set in the unit. The file
-must be a regular file owned by the service user and inaccessible to group and
-others.
 
 ### 4. Install and start the unit
 
@@ -72,9 +64,6 @@ The unit applies:
 - `ReadWritePaths=/var/lib/kairo`;
 - `UMask=0077`.
 
-The daemon must read the vault key from `/etc/kairo`; this is allowed under
-`ProtectSystem=strict` because the path is read-only, not hidden.
-
 ### 5. Logs
 
 Kairo writes logs to stderr. Under systemd they go to the journal:
@@ -87,18 +76,10 @@ journalctl -u kairo --since "1 hour ago"
 Set `log_format = "json"` in `/var/lib/kairo/config.toml` for structured
 one-object-per-line logs. Restart the service after changing configuration.
 
-### 6. Landlock
+### 6. Session-First operation
 
-Filesystem confinement requires Linux 5.13+ with Landlock enabled and applies to
-headless `cli` runs. Kairo uses ABI V3 in best-effort mode: on unsupported
-kernels it logs nothing special and continues without filesystem confinement. Do
-not rely on Landlock on such kernels. Process-group isolation and the admin gate
-still apply.
-
-### 7. Session-First operation
-
-`pull` and `wake` agents need no runner and no extra service. The daemon serves
-`kairo next`, `kairo wait`, and `kairo exec` over the Unix socket, and the live
+`pull` and `wake` agents need no extra service. The daemon serves `kairo next`,
+`kairo wait`, and the memory/schedule calls over the Unix socket, and the live
 session runs the same `kairo` binary:
 
 ```bash
@@ -111,9 +92,9 @@ kairo next --agent example
   `ReadWritePaths=/var/lib/kairo`.
 - The socket and token files are `0600`, so run the session as the `kairo`
   service user. A session under another account cannot connect without
-  deliberately widening permissions, which weakens the token boundary.
+  deliberately widening permissions.
 
-For `delivery = "wake"`, `wake_cmd` runs inside the daemon's systemd sandbox
+For `delivery = "wake"`, `wake_cmd` runs inside the daemon's systemd isolation
 (`ProtectHome=true`, `PrivateTmp=true`, service user). It must be able to reach
 the channel that hosts the session:
 
@@ -128,10 +109,9 @@ the channel that hosts the session:
 hook. Only `{{agent_id}}` is substituted, and event data arrives through the
 environment and stdin, never through shell interpolation.
 
-Keep the vault passphrase out of the session environment. `kairo exec` lets the
-daemon decrypt and inject secrets, so do not export `KAIRO_VAULT_PASSPHRASE` or
-`KAIRO_VAULT_KEY_FILE` in the session. For a hard boundary, run the daemon as a
-dedicated user and keep `/var/lib/kairo` unreadable to the session account.
+Kairo does not sandbox the harness. The live session keeps the filesystem and
+network access of its own OS user. Use a dedicated account for the daemon and a
+separate account or host for sessions when you need a hard boundary.
 
 ## macOS with launchd
 
@@ -149,19 +129,11 @@ cargo install --path crates/kairo-cli
 ```bash
 mkdir -p "$HOME/Library/Application Support/kairo"
 mkdir -p "$HOME/Library/Logs"
-mkdir -p "$HOME/.config/kairo"
-chmod 700 "$HOME/.config/kairo"
 ```
 
 `KAIRO_HOME` in the plist is
 `/Users/YOUR_USER/Library/Application Support/kairo`. Replace `YOUR_USER` with
 the real account name before loading.
-
-The vault key path in the template is
-`/Users/YOUR_USER/.config/kairo/vault.key`; create the parent directory with
-mode `0700` and the key file with mode `0600`. Keeping the key outside
-`KAIRO_HOME` separates it from `vault.enc`. For stronger separation, use a
-dedicated user.
 
 ### 3. Install the LaunchAgent
 
@@ -184,12 +156,13 @@ Unload with:
 launchctl bootout gui/$(id -u)/com.kairo.daemon
 ```
 
-The plist includes `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin` so
-`resolve_command_path` can find runners such as `claude` or `opencode`.
+The plist includes `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin` so the
+daemon can find `tmux` and bridge CLIs used by `wake_cmd`.
 
-macOS has no Landlock. A `cli` run uses the same UID as the daemon and can read
-files that UID can read. Use a dedicated account and keep `KAIRO_HOME`, the
-vault, and the key outside the runner's reachable tree.
+macOS has no kernel-level confinement from Kairo. The session runs with your
+user's permissions; Kairo only owns the queue, leases, budgets, and memories.
+Keep the daemon and the session under the same account for socket access, or
+widen access deliberately.
 
 ### Session-First on macOS
 
@@ -202,9 +175,8 @@ export KAIRO_HOME="$HOME/Library/Application Support/kairo"
 kairo next --agent example
 ```
 
-In `pull` and `wake`, the session has the filesystem reach of your user account;
-Kairo does not confine it. Keep the vault passphrase out of your shell profile
-if the session should not be able to open the vault and its key file.
+In `pull` and `wake`, the session has the filesystem reach of your user account.
+Keep `KAIRO_HOME` readable only by that user.
 
 ## Backups
 
@@ -225,20 +197,12 @@ Alternatively, stop the daemon and copy `kairo.db`, `kairo.db-wal`, and
 `kairo.db-shm` together. Copying only `kairo.db` while the daemon is running can
 lose recent WAL transactions.
 
-`sessions/` holds ephemeral session tokens. It does not need to be backed up,
-and restoring old token files is not useful.
-
-### Vault
-
-Back up `vault.enc` together with the passphrase/key file, stored separately
-from the ciphertext. The vault uses atomic rename, but a backup of the whole
-Kairo home is still most consistent with the daemon stopped.
+`sessions/` holds ephemeral session tokens. It does not need to be backed up.
 
 ### Restore
 
 1. Stop the service.
-2. Restore `kairo.db` (and WAL/SHM when using a file copy), `vault.enc`, and the
-   key file.
+2. Restore `kairo.db` (and WAL/SHM when using a file copy).
 3. Restore ownership and permissions (`kairo:kairo` on Linux, `0600` files,
    `0700` directories).
 4. Start the service and verify `kairo runs tail` and `kairo cost report`.
@@ -247,7 +211,7 @@ Kairo home is still most consistent with the daemon stopped.
 
 Install the new binary over the old path, restart the service, and verify the
 logs. Database migrations are idempotent and run when the daemon opens the
-database. Back up the database and vault before upgrading.
+database. Back up the database before upgrading.
 
 ## Health checks
 
@@ -255,6 +219,6 @@ database. Back up the database and vault before upgrading.
 - `kairo wait --agent <id> --timeout 1s` proves the daemon is reachable from a
   session: it returns `NO_EVENTS` when the queue is idle, and claims an event if
   one is ready.
-- `kairo runs tail --limit 20` shows recent executions, including session runs.
+- `kairo runs tail --limit 20` shows recent executions.
 - `kairo cost report --days 1` shows daily usage.
-- `kairo approvals list --status pending` shows work waiting for a human.
+- `kairo agent list` shows paused agents and pending work.

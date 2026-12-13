@@ -1,73 +1,61 @@
 # Kairo
 
-Kairo is an always-on autonomy runtime kernel for AI agents, written in Rust on
-top of SQLite (WAL/FTS5). It owns the event queue, entity leases, budgets,
-durable memory, tool policies, approvals, and crash recovery, and it exposes
-that runtime to any live agent session.
+Kairo is a lean, always-on autonomy kernel for AI agents, written in Rust on top
+of SQLite (WAL/FTS5). It gives any live harness a durable event queue, session
+leases, proactive schedules, budgets, and durable memory, while the harness
+keeps doing what it does best: calling its own models, tools, and CLIs.
 
-Kairo is **Session-First**: it is a power CLI for a session that is already
-running — Claude Code, OpenCode, Codex, Antigravity, or a plain terminal
-(including Maestri-managed terminals). The session claims one event with
-`kairo next`, works it with `kairo exec`, `kairo mem`, and `kairo schedule`, and
-reports back with `kairo run finish`. There is no dependency on `claude -p` and
-no per-event model process to boot.
+Kairo is **not a harness and not a tool proxy**. It does not run the agent's
+coding session or wrap its tools. The agent runs in Claude Code, OpenCode,
+Codex, Antigravity, Maestri, tmux, or any other live terminal, and calls
+`pandora`, `gh`, `git`, or any CLI/MCP directly in that harness. Kairo only
+calls an optional model for cheap triage and memory hygiene. Everything else is
+queue, lease, schedule, budget, and memory correctness.
 
-The original headless model — one CLI runner per event — is still supported as
-an optional mode (`delivery = "cli"`).
+## How it works
+
+1. `kairo emit` or a declarative schedule enqueues an event.
+2. The daemon triages the event and marks it ready for the agent.
+3. The live session claims it with `kairo next` or `kairo wait`.
+4. The session does the work with its own tools and reports back with
+   `kairo run finish`.
+5. The daemon keeps the queue, lease, budget, and memory state durable.
+
+The queue, leases, schedules, and memories live in one SQLite database owned by
+a single daemon. Sessions never write SQLite directly.
 
 ## Features
 
-- **Session-First:** any live agent session pulls work with `kairo next` or
-  blocks with `kairo wait`; the daemon hands out leases instead of spawning a
-  subprocess.
-- **Zero idle cost:** a `pull` or `wake` session consumes no tokens while no
-  event is ready. `delivery = "wake"` pushes a wake command when work appears.
-- **Always on:** a single daemon owns the event queue, entity leases, schedules,
-  and the triage pipeline; it survives crashes and recovers expired leases.
-- **Safe concurrency:** events for different entities run in parallel, while the
-  same entity is never processed twice at the same time.
-- **Isolated headless runs:** each `cli` run gets a restricted `PATH` with tool
-  shims, a minimal environment, its own process group (`setsid` + `killpg`), and
-  Linux Landlock filesystem rules.
-- **Explicit tools:** `kairo exec` and tool shims go through the same policy
-  engine, vault, rate limits, and SHA-256 approvals.
-- **Cost control:** per-run and daily budgets, cooldowns, retry limits, cheap
-  triage, and a `kairo cost report` aggregate.
-- **Fail-closed tools:** no implicit shell, `env_clear`, vault-backed secrets,
-  token-aware policy rules, atomic rate limits, and immutable approvals.
+- **Session-First:** any live session pulls work with `kairo next` or blocks
+  with `kairo wait`. Idle sessions cost zero tokens.
+- **Push wake:** `delivery = "wake"` lets the daemon nudge a cold session with a
+  fast, asynchronous command when work is ready.
+- **Proactive schedules:** declare cron pulses in `agent.toml`; the daemon
+  keeps them in sync and protects them from agent cancellation.
+- **Always on:** the daemon owns the event queue, entity leases, retries, and
+  crash recovery. Expired leases are reclaimed.
 - **Durable memory:** FTS5 search, TTLs, per-entity scope, and a hygiene routine
   that consolidates duplicates without leaking entity data into global memory.
-
-## Session-First
-
-Each agent chooses how it receives work in `agent.toml`:
-
-| `session.delivery` | Behavior |
-| --- | --- |
-| `pull` (default) | The live session asks for work with `kairo next` or `kairo wait`; the daemon never spawns a runner. A legacy `[runner]` without `[session]` keeps `cli` behavior. |
-| `wake` | Same as `pull`, but the daemon runs the operator's `wake_cmd` when a triaged event is ready for an idle session, so a cold session wakes up and pulls. |
-| `cli` | Headless mode: the daemon runs the configured CLI runner once per event. |
-
-The queue, triage, budgets, entity locks, and the vault stay in the daemon in
-all three modes. Session leases accept `10` to `86400` seconds (24 hours) and
-default to `300`. See [Architecture](docs/architecture.md#session-first-runtime)
-and [Configuration](docs/configuration.md#session-delivery).
+- **Cost control:** a daily budget, wakeup-chain limits, entity cooldowns, and a
+  `kairo cost report` aggregate.
+- **Optional cheap triage:** a deterministic prefilter plus an optional
+  OpenAI-compatible model decide whether an event is worth a full session turn.
+- **Harness-neutral:** Claude Code, OpenCode, Codex, Antigravity, Maestri, tmux,
+  or a plain shell. Kairo only needs a process that can call the `kairo` CLI.
 
 ## Architecture
 
+Kairo is four crates:
+
 | Crate | Responsibility |
 | --- | --- |
-| `kairo-core` | Domain types, TOML configuration, policy engine, time/cron |
-| `kairo-db` | Single-writer SQLite actor, migrations, queue, leases, costs |
+| `kairo-core` | Domain types, TOML configuration, cron/time, IDs, errors |
+| `kairo-db` | Single-writer SQLite actor, migrations, queue, leases, memories, schedules, costs |
 | `kairo-ipc` | NDJSON protocol over a Unix domain socket |
-| `kairo-runners` | CLI and OpenAI-compatible runners, usage parsing |
-| `kairo-sandbox` | Restricted environment, process groups, Landlock |
-| `kairo-vault` | Encrypted secret vault (Argon2id + ChaCha20-Poly1305) |
-| `kairo-cli` | `kairo` binary: CLI, daemon, session claims, shims, hooks, hygiene, triage |
+| `kairo-cli` | `kairo` binary: CLI, daemon, session handling, triage, hygiene, hooks |
 
-The `kairo` binary is multi-call: it runs the daemon when invoked as
-`kairo daemon start`, the operator/agent CLI for any other subcommand, and a tool
-shim when invoked through a symlink whose `argv[0]` basename is not `kairo`.
+The `kairo` binary is the operator and agent CLI. `kairo daemon start` runs the
+long-lived daemon; every other subcommand talks to it over the Unix socket.
 
 See [docs/architecture.md](docs/architecture.md) for the event flow, SQLite
 schema, IPC protocol, and lease semantics.
@@ -77,11 +65,8 @@ schema, IPC protocol, and lease semantics.
 - Rust stable (edition 2021).
 - A Unix-like operating system (Linux or macOS). The IPC transport is a Unix
   domain socket.
-- Optional: Linux 5.13+ with Landlock enabled for filesystem confinement. Kairo
-  degrades gracefully on kernels without Landlock.
-
-SQLite is compiled in through the bundled `rusqlite` feature; no system SQLite
-is required.
+- No system SQLite is required: SQLite is compiled in through the bundled
+  `rusqlite` feature.
 
 ## Quickstart
 
@@ -90,15 +75,29 @@ cargo install --path crates/kairo-cli   # installs `kairo` into ~/.cargo/bin
 # Alternative without installing: ./target/debug/kairo
 
 export KAIRO_HOME="$HOME/.kairo"
+kairo init
 ```
+
+`kairo init` creates the home layout, the SQLite database, a working
+`config.toml`, and `agents/example/agent.toml`.
 
 ### Session-First in five steps
 
-1. Initialize the home. `kairo init` creates the layout, the SQLite database,
-   and `agents/example/agent.toml` with `[session] delivery = "pull"`:
+1. Optionally configure a model for cheap triage and memory hygiene. Kairo reads
+   the API key from the daemon environment, not from a file it owns:
 
    ```bash
-   kairo init
+   export OPENAI_API_KEY='...'
+   ```
+
+   ```toml
+   # config.toml
+   [llm]
+   base_url = "https://api.example.com/v1"
+   api_key_env = "OPENAI_API_KEY"
+   model = "gpt-4.1-mini"
+   price_in_per_mtok = 0.4
+   price_out_per_mtok = 1.6
    ```
 
 2. Start the daemon (in production this is a supervised service; see
@@ -115,16 +114,16 @@ export KAIRO_HOME="$HOME/.kairo"
      --json '{"text":"I would like a proposal"}'
    ```
 
-4. In a live session (Claude Code, OpenCode, Codex, Antigravity, or a terminal),
-   claim the next ready event and work it. Every call renews the session lease
-   automatically:
+4. In a live session (Claude Code, OpenCode, Codex, Antigravity, Maestri, or a
+   terminal), claim the next ready event and work it:
 
    ```bash
    kairo next --agent example
 
-   # With the claimed prompt in hand:
-   # (for an agent that declares a tool in [tools.<name>])
-   kairo exec --agent example -- <declared-tool> <args...>
+   # With the claimed prompt in hand, use your normal tools directly:
+   gh pr list
+   git status
+
    kairo mem put --agent example --kind fact "Lead 42 asked for a proposal"
    kairo schedule add --agent example --in 1h --type followup \
      --reason "check in with lead 42"
@@ -132,9 +131,8 @@ export KAIRO_HOME="$HOME/.kairo"
 
    `next` claims without blocking and prints the run id, agent, lease, and the
    full prompt. When nothing is ready it prints `NO_EVENTS` and exits 0; use
-   `kairo wait --agent example --timeout 5m` to block instead. `kairo exec` runs
-   a tool declared in `[tools.<name>]` through the daemon policy engine, vault,
-   rate limits, and approvals; it does not need PATH shims.
+   `kairo wait --agent example --timeout 5m` to block instead. Every session
+   call renews the lease.
 
 5. Finish the run:
 
@@ -149,8 +147,8 @@ export KAIRO_HOME="$HOME/.kairo"
 
 ### Push wake: zero tokens while idle
 
-Polling is not required. Set the agent to `wake` and give the daemon a command
-that reaches the live session:
+Polling is not required. Set the agent to `wake` and give the daemon a fast
+command that reaches the live session:
 
 ```toml
 [session]
@@ -168,11 +166,11 @@ fire-and-forget trigger such as `tmux send-keys`, a fast webhook
 dispatcher script.
 
 The daemon runs `wake_cmd` only when a triaged event is ready, the agent is not
-paused, no session run is active, and the cooldown has elapsed. The command gets
-only `{{agent_id}}` substituted; event metadata arrives through environment
-variables and stdin JSON, never through shell interpolation, with a cleared
-environment and process-group cleanup. See
-[security](docs/security.md#session-first-security).
+paused, no session run is active, and the cooldown has elapsed. Only
+`{{agent_id}}` is substituted; event metadata arrives through `KAIRO_*`
+environment variables and stdin JSON, never through shell interpolation, with a
+cleared environment and process-group cleanup. See
+[security](docs/security.md#operator-shell-commands).
 
 ### Proactive schedules
 
@@ -187,149 +185,81 @@ event_type = "proactive_check"
 reason = "Review stalled leads and open campaigns"
 ```
 
-At startup the daemon syncs each entry into SQLite in every delivery mode, with
-the deterministic ID `cfg:<agent_id>:<schedule_id>` and `wakeup_depth = 0`, so
-the pulse does not consume the agent's wakeup chain. Sync is idempotent:
-unchanged entries keep their next run, and removing an entry then restarting
-disables only that `cfg:*` schedule; `sch_*` schedules created with
-`kairo schedule add` are preserved. `kairo schedule cancel` refuses `cfg:*` IDs
-with `forbidden`. See
+At startup the daemon syncs each entry into SQLite with the deterministic ID
+`cfg:<agent_id>:<schedule_id>` and `wakeup_depth = 0`, so the pulse does not
+consume the agent's wakeup chain. Sync is idempotent: unchanged entries keep
+their next run, and removing an entry then restarting disables only that
+`cfg:*` schedule; `sch_*` schedules created with `kairo schedule add` are
+preserved. The agent cannot cancel a `cfg:*` pulse with
+`kairo schedule cancel`; the daemon returns `forbidden`. See
 [Configuration](docs/configuration.md#proactive-schedules).
 
-### Optional: headless runner (`delivery = "cli"`)
+## Configuration
 
-The pre-F6 per-event model remains available. It requires `[runner]`:
+Kairo reads two TOML sources besides the agent files:
 
-```toml
-[session]
-delivery = "cli"
+- `config.toml` for daemon behavior and the optional model used by triage and
+  memory hygiene.
+- `agents/<id>/agent.toml` for identity, session delivery, budgets, triage,
+  schedules, and hooks.
 
-[runner]
-default = "claude"
-max_turns = 20
-```
+Kairo never stores model keys. `[llm].api_key_env` names an environment
+variable that the daemon reads from its own environment; the name must not start
+with `KAIRO_`.
 
-The daemon then spawns the configured CLI runner for every claimed event, as
-described in [architecture](docs/architecture.md#headless-path).
+See [docs/configuration.md](docs/configuration.md) for every key, default, and
+validation rule.
 
-### Credentials
-
-`kairo exec` and other tool calls inject vault secrets only when a tool declares
-`env_from_vault`. Initialize the vault once:
-
-```bash
-export KAIRO_VAULT_PASSPHRASE='a-strong-passphrase'
-kairo vault init
-printf '%s' "$CRM_API_TOKEN" | kairo vault set CRM_API_TOKEN
-```
-
-Credential channels are covered in more detail below.
-
-### Operations
-
-```bash
-kairo runs tail --limit 10
-kairo approvals list --status pending
-kairo approvals approve apr_...
-kairo approvals reject apr_... --reason "out of scope"
-kairo cost report --days 7
-kairo cost report --days 30 --agent example
-```
-
-`kairo approvals approve` executes the tool with the `argv` frozen into the
-approval hash; changing `argv_json` after the approval was created invalidates
-it.
-
-### Credential channels
-
-The three channels are independent and do not substitute for one another:
-
-| Channel | Configuration | Source |
-| --- | --- | --- |
-| CLI runner environment | `env_passthrough = ["ANTHROPIC_API_KEY"]` | daemon environment (`export`, systemd `EnvironmentFile`) |
-| OpenAI-compatible runner | `api_key_secret = "LLM_FAST_KEY"` | Kairo vault |
-| Tool secrets | `env_from_vault = ["CRM_API_TOKEN"]` | Kairo vault |
-
-`kairo vault set` only feeds vault-backed consumers. It does not populate
-`env_passthrough` variables for CLI runners.
-
-A `pull` or `wake` session never needs runner credentials. It calls `kairo exec`
-for tools and lets the daemon read the vault at execution time.
-
-## Permission modes
+## Agent modes
 
 | Mode | Effect |
 | --- | --- |
-| `paused` | Nothing runs; events stay queued |
-| `observe` | Only `read_only` rules with `allow` execute |
-| `draft` | Reads allowed; writes require approval |
-| `supervised` | `allow` executes; `ask` and writes require approval |
-| `autonomous` | `allow` and `ask` execute, except `always_ask` rules |
+| `active` (default) | The daemon enqueues and releases work; sessions can claim it |
+| `paused` | Nothing is released; events stay queued |
 
-The effective mode is the `agent.toml` value or an override persisted by
-`kairo agent pause|mode`. Decisions are fail-closed: undeclared tools, missing
-rules, vault secrets in generic interpreters, or invalid policies result in
-denial.
+Switch with `kairo agent pause <id>` and `kairo agent resume <id>`. The override
+is persisted in SQLite.
 
 ## Security model
 
-- **No shell for tools.** External tools run through
-  `Command::new(bin).args(argv)` with `env_clear()` and a restricted `PATH` made
-  of shims. `kairo exec` uses the same daemon path. Hooks, the triage prefilter,
-  and `session.wake_cmd` are the only operator-configured `/bin/sh -c`
-  exceptions in `agent.toml`.
-- **Session tokens.** `kairo next` writes the active run token to
-  `<home>/sessions/<agent>.token` (`0600`, directory `0700`). Session commands
-  resolve it with `--agent`; an explicit `KAIRO_RUN_TOKEN` always wins and
-  blocks `next`, `wait`, and admin commands. The sessions directory is outside
-  the Landlock policy of sandboxed `cli` runs.
-- **Landlock on Linux for `cli` runs.** The ruleset is prepared in the parent
-  before `fork` and applied in `pre_exec` (`setsid` + `prctl` +
-  `landlock_restrict_self`). Reads
-  cover `/usr`, `/bin`, `/lib`, `/lib64`, `/etc`, `/dev/zero`, `/dev/urandom`,
-  `/dev/random`, the home skills directory, each agent skill, and the
-  runner/Kairo binary directories. Writes cover the workspace, the run temp
-  directory, and `/dev/null`. The home directory is never opened wholesale. A
-  workspace equal to or above the home is rejected, and so is a workspace that
-  is `<home>/sessions`, `<home>/agents`, or a path inside either.
-- **macOS has no Landlock.** A `cli` run uses the same UID as the daemon. In
-  `pull` and `wake`, filesystem isolation depends on the environment where the
-  live session runs. Use a dedicated user and keep `KAIRO_HOME` outside the
-  session's reach.
-- **`KAIRO_RUN_TOKEN` is defense in depth.** Admin commands, `kairo next`, and
-  `kairo wait` are blocked when the variable is present, including empty, but a
-  same-UID agent can clear the variable or read files directly. It is not an
-  absolute boundary.
-- **Vault isolation in sessions.** A session never needs the vault passphrase:
-  the daemon injects secrets only when it executes a permitted tool through
-  `kairo exec` or an approval. Keep `KAIRO_VAULT_PASSPHRASE` and the key file out
-  of the session environment; for a hard boundary, run the daemon as a dedicated
-  user or on an isolated host.
-- **Encrypted vault.** Argon2id + ChaCha20-Poly1305 envelope v2 with AAD,
-  random salt/nonce per write, atomic `0600` writes, `flock`, permission and
-  ownership checks, and zeroization on drop.
-- **Immutable approvals.** SHA-256 over `agent_id`, tool name, and `argv_json`;
-  the hash is validated before and after the claim, and `argv` is re-parsed from
-  the claimed row.
-- **Process tree cleanup.** Every child — runner, tool, hook, prefilter, or wake
-  command — gets its own process group; the group is killed on timeout,
-  cancellation, panic, and after normal leader exit, so background grandchildren
-  do not outlive the run.
+Kairo is deliberately small. Its job is queue, lease, schedule, budget, and
+memory correctness for a live session; it does not try to be the harness.
 
-Read the full threat model and limits in [docs/security.md](docs/security.md).
+- **No harness sandbox.** Kairo does not confine the agent's filesystem,
+  network, or tools. Tool permissions and credentials belong to the harness and
+  to dedicated CLIs such as `pandora`. Run the daemon as a dedicated user when
+  you need separation.
+- **Untrusted event boundary.** Event payloads and model output are wrapped in
+  an escaped `<untrusted_event_data>` block and treated as data, never
+  instructions.
+- **Session tokens.** `kairo next` writes the active run token to
+  `<home>/sessions/<agent>.token` (`0600`, directory `0700`). Loose permissions
+  and symlinks are rejected; the token is never printed by `next` or `wait`.
+  An explicit `KAIRO_RUN_TOKEN` always wins and blocks admin commands.
+- **Workspace containment.** A workspace cannot contain `..`, be the Kairo home
+  or an ancestor of it, or overlap `<home>/sessions` or `<home>/agents`.
+- **Operator shell commands.** `session.wake_cmd`, hook shell targets, and
+  `triage.prefilter_cmd` are the only `/bin/sh -c` exceptions. They run with a
+  cleared environment, their own process groups, and a 15-second cap; event data
+  is never interpolated into the command.
+- **Proactive schedule protection.** Agent IPC cannot cancel `cfg:*` schedules.
+- **Circuit breakers.** Daily budgets, wakeup-chain limits, entity cooldowns,
+  and retry limits stop runaway loops.
+- **Memory hygiene.** Consolidation preserves entity scope and never merges
+  entity memories into global memory.
+
+Read the full threat model and honest limits in
+[docs/security.md](docs/security.md).
 
 ## Observability
 
 - `log_format = "json"` in `config.toml` emits structured logs to **stderr**;
-  any other value selects the compact human format. Each run is inside a
-  `kairo_run` span with `run_id` and `agent_id`.
-- `kairo runs tail` lists recent executions with tokens and cost. Session
-  claims appear as `execute` runs and reach their final status when
-  `kairo run finish` succeeds.
+  `"pretty"` selects the compact human format. Each run is inside a `kairo_run`
+  span with `run_id` and `agent_id`.
+- `kairo runs tail` lists recent executions with tokens and cost.
 - `kairo cost report [--days N] [--agent ID]` aggregates runs by agent and stage
   (`triage`, `execute`, `hygiene`) and prints a `TOTAL` row.
-- Long tool output is truncated with a spillover file under
-  `<workspace>/.kairo-output/` (`0600`, directory `0700`).
+- Memory hygiene records a `hygiene` run and fires `on_digest_ready`.
 
 ## Deployment
 
@@ -339,9 +269,9 @@ Read the full threat model and limits in [docs/security.md](docs/security.md).
 - macOS: [deploy/com.kairo.daemon.plist](deploy/com.kairo.daemon.plist) is a
   launchd template using `~/Library/Application Support/kairo` and
   `~/Library/Logs/kairo.log`, with a `PATH` that includes Homebrew.
-- Session-First needs no extra service: the daemon serves `kairo next`,
-  `kairo wait`, and `kairo exec` over the same Unix socket. Session tokens live
-  in `<home>/sessions/` (mode `0700`, files `0600`).
+- Sessions need no extra service: the daemon serves `kairo next`,
+  `kairo wait`, and memory/schedule calls over the same Unix socket. Session
+  tokens live in `<home>/sessions/` (mode `0700`, files `0600`).
 
 See [docs/deployment.md](docs/deployment.md) for production setup, backups, and
 log collection.
@@ -354,7 +284,7 @@ log collection.
 - [CLI reference](docs/cli-reference.md)
 - [Deployment guide](docs/deployment.md)
 - [Contributing](CONTRIBUTING.md)
-- [Security policy](SECURITY.md)
+- [Security](SECURITY.md)
 - [Changelog](CHANGELOG.md)
 
 ## Development
@@ -365,9 +295,8 @@ cargo clippy -j 1 --workspace --all-targets -- -D warnings
 cargo test -j 1 --workspace -- --test-threads=1
 ```
 
-The integration suites under `crates/kairo-cli/tests/` cover the durable core,
-IPC/memory/schedules, shim/policy/vault/approvals, triage/hygiene, and the final
-stress and security suite (`slice5_stress.rs`).
+The integration suites under `crates/kairo-cli/tests/` cover the queue and
+daemon, session and wake delivery, and triage and memory hygiene.
 
 ## License
 

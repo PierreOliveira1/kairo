@@ -16,8 +16,6 @@
     <dict>
         <key>KAIRO_HOME</key>
         <string>/Users/YOUR_USER/Library/Application Support/kairo</string>
-        <key>KAIRO_VAULT_KEY_FILE</key>
-        <string>/Users/YOUR_USER/.config/kairo/vault.key</string>
         <key>PATH</key>
         <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>

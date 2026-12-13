@@ -13,33 +13,19 @@ lease_secs = 60
 heartbeat_secs = 20
 max_concurrent_runs = 4
 log_format = "pretty"
-"#;
 
-const RUNNERS_TOML: &str = r#"# Available CLI runners. None of them uses a shell: arguments are passed
-# directly to the executable with the rendered templates.
-
-[runners.claude-code]
-kind = "cli"
-command = "claude"
-args = ["-p", "{{prompt}}", "--output-format", "stream-json", "--verbose", "--max-turns", "{{max_turns}}"]
-usage_parser = "claude_stream_json"
-
-[runners.opencode]
-kind = "cli"
-command = "opencode"
-args = ["run", "--format", "json", "{{prompt}}"]
-usage_parser = "opencode_json"
-
-[runners.echo-mock]
-kind = "cli"
-command = "echo"
-args = ["{{prompt}}"]
-usage_parser = "plain"
+# Optional OpenAI-compatible model for triage and memory hygiene.
+# [llm]
+# base_url = "https://api.openai.com/v1"
+# api_key_env = "OPENAI_API_KEY"
+# model = "gpt-4.1-mini"
+# price_in_per_mtok = 0.4
+# price_out_per_mtok = 1.6
 "#;
 
 const AGENT_TOML: &str = r#"[agent]
 id = "example"
-mode = "supervised"
+mode = "active"
 workspace = "workspaces/example"
 skills = ["skills/core-always-on.md", "skills/memory-hygiene.md"]
 
@@ -48,14 +34,12 @@ delivery = "pull"
 lease_secs = 300
 
 [budget]
-max_usd_per_run = 1.0
-max_usd_per_day = 5.0
+max_usd_per_day = 10.0
 max_wakeups_chain = 3
-timeout_secs = 300
+cooldown_secs = 0
 "#;
 
 const CORE_ALWAYS_ON_SKILL: &str = include_str!("../../../skills/core-always-on.md");
-const APPROVAL_BRIEF_SKILL: &str = include_str!("../../../skills/approval-brief.md");
 const MEMORY_HYGIENE_SKILL: &str = include_str!("../../../skills/memory-hygiene.md");
 
 /// Creates the minimal home structure and initializes the database.
@@ -94,7 +78,6 @@ pub async fn init_home(paths: &KairoPaths) -> anyhow::Result<()> {
     }
 
     write_if_missing(&paths.config_file(), CONFIG_TOML)?;
-    write_if_missing(&paths.runners_file(), RUNNERS_TOML)?;
     write_if_missing(
         &paths.agents_dir().join("example").join("agent.toml"),
         AGENT_TOML,
@@ -102,10 +85,6 @@ pub async fn init_home(paths: &KairoPaths) -> anyhow::Result<()> {
     write_if_missing(
         &paths.skills_dir().join("core-always-on.md"),
         CORE_ALWAYS_ON_SKILL,
-    )?;
-    write_if_missing(
-        &paths.skills_dir().join("approval-brief.md"),
-        APPROVAL_BRIEF_SKILL,
     )?;
     write_if_missing(
         &paths.skills_dir().join("memory-hygiene.md"),

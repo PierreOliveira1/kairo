@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use kairo_core::{AgentMode, ApprovalStatus, MemoryKind, RunStatus};
+use kairo_core::{MemoryKind, RunStatus};
 
 /// Always-on autonomy kernel.
 #[derive(Debug, Parser)]
@@ -17,7 +17,7 @@ pub struct Cli {
     #[arg(long, global = true, env = "KAIRO_SOCKET", value_name = "PATH")]
     pub socket: Option<PathBuf>,
 
-    /// Ephemeral token for the current run.
+    /// Session token for the current run.
     #[arg(
         long = "run-token",
         global = true,
@@ -69,18 +69,6 @@ pub enum Command {
         json: String,
     },
 
-    /// Manages agents.
-    Agent {
-        #[command(subcommand)]
-        action: AgentCommand,
-    },
-
-    /// Queries executions.
-    Runs {
-        #[command(subcommand)]
-        action: RunsCommand,
-    },
-
     /// Claims the next ready event for a session.
     Next {
         /// Agent claiming the event.
@@ -105,17 +93,6 @@ pub enum Command {
         /// Print the response as JSON (the run token is omitted).
         #[arg(long)]
         json: bool,
-    },
-
-    /// Executes a declared tool through the current session or run.
-    Exec {
-        /// Agent whose session token authorizes the call.
-        #[arg(long)]
-        agent: Option<String>,
-
-        /// Tool and arguments, passed without a shell.
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<String>,
     },
 
     /// Queries and stores memories over IPC.
@@ -148,16 +125,16 @@ pub enum Command {
         action: RunCommand,
     },
 
-    /// Manages the encrypted secrets vault.
-    Vault {
+    /// Manages agents.
+    Agent {
         #[command(subcommand)]
-        action: VaultCommand,
+        action: AgentCommand,
     },
 
-    /// Queries and decides tool approvals.
-    Approvals {
+    /// Queries executions.
+    Runs {
         #[command(subcommand)]
-        action: ApprovalsCommand,
+        action: RunsCommand,
     },
 
     /// Runs durable-memory hygiene.
@@ -177,7 +154,7 @@ pub enum Command {
 pub enum DaemonCommand {
     /// Starts the daemon loop.
     Start {
-        /// Processes a single round of events and exits.
+        /// Processes a single drain of eligible events and exits.
         #[arg(long)]
         once: bool,
     },
@@ -191,31 +168,8 @@ pub enum AgentCommand {
     /// Pauses an agent.
     Pause { id: String },
 
-    /// Sets an agent mode.
-    Mode { id: String, mode: CliAgentMode },
-}
-
-/// Mirror of `AgentMode` for the clap parser.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-#[value(rename_all = "snake_case")]
-pub enum CliAgentMode {
-    Paused,
-    Observe,
-    Draft,
-    Supervised,
-    Autonomous,
-}
-
-impl From<CliAgentMode> for AgentMode {
-    fn from(mode: CliAgentMode) -> Self {
-        match mode {
-            CliAgentMode::Paused => AgentMode::Paused,
-            CliAgentMode::Observe => AgentMode::Observe,
-            CliAgentMode::Draft => AgentMode::Draft,
-            CliAgentMode::Supervised => AgentMode::Supervised,
-            CliAgentMode::Autonomous => AgentMode::Autonomous,
-        }
-    }
+    /// Resumes a paused agent.
+    Resume { id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -293,7 +247,7 @@ pub enum ScheduleCommand {
         #[arg(long = "in", value_name = "DUR")]
         delay: Option<String>,
 
-        /// Cron expression (5 or 6 fields, UTC).
+        /// Cron expression (5, 6, or 7 fields, UTC).
         #[arg(long)]
         cron: Option<String>,
 
@@ -352,50 +306,6 @@ impl From<RunStatusArg> for RunStatus {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum VaultCommand {
-    /// Creates an empty vault in the Kairo home.
-    Init,
-
-    /// Stores a secret read exclusively from stdin.
-    Set { key: String },
-
-    /// Lists only secret names.
-    List,
-
-    /// Removes a secret from the vault.
-    Delete { key: String },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ApprovalsCommand {
-    /// Lists approvals, optionally filtered by agent and status.
-    List {
-        #[arg(long)]
-        agent: Option<String>,
-
-        #[arg(long, value_enum)]
-        status: Option<CliApprovalStatus>,
-
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-    },
-
-    /// Shows approval details.
-    Show { id: String },
-
-    /// Approves and executes a pending approval.
-    Approve { id: String },
-
-    /// Rejects a pending approval.
-    Reject {
-        id: String,
-
-        #[arg(long)]
-        reason: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
 pub enum HygieneCommand {
     /// Expires TTLs and consolidates memory duplicates.
     Run {
@@ -419,29 +329,6 @@ pub enum CostCommand {
     },
 }
 
-/// Mirror of `ApprovalStatus` for the clap parser.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-#[value(rename_all = "snake_case")]
-pub enum CliApprovalStatus {
-    Pending,
-    Approved,
-    Rejected,
-    Expired,
-    Executed,
-}
-
-impl From<CliApprovalStatus> for ApprovalStatus {
-    fn from(status: CliApprovalStatus) -> Self {
-        match status {
-            CliApprovalStatus::Pending => ApprovalStatus::Pending,
-            CliApprovalStatus::Approved => ApprovalStatus::Approved,
-            CliApprovalStatus::Rejected => ApprovalStatus::Rejected,
-            CliApprovalStatus::Expired => ApprovalStatus::Expired,
-            CliApprovalStatus::Executed => ApprovalStatus::Executed,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,7 +349,7 @@ mod tests {
         let default = Cli::try_parse_from(["kairo", "cost", "report"]).expect("valid default");
         match default.command {
             Command::Cost {
-                action: crate::cli::CostCommand::Report { days, agent },
+                action: CostCommand::Report { days, agent },
             } => {
                 assert_eq!(days, 7);
                 assert!(agent.is_none());
@@ -502,22 +389,6 @@ mod tests {
     }
 
     #[test]
-    fn exec_accepts_hyphenated_tool_arguments() {
-        let cli = Cli::try_parse_from([
-            "kairo", "exec", "--agent", "agent-a", "--", "git", "status", "--short",
-        ])
-        .expect("valid exec");
-
-        match cli.command {
-            Command::Exec { agent, command } => {
-                assert_eq!(agent.as_deref(), Some("agent-a"));
-                assert_eq!(command, vec!["git", "status", "--short"]);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-    }
-
-    #[test]
     fn mem_schedule_and_run_accept_global_agent() {
         for args in [
             vec!["kairo", "mem", "--agent", "agent-a", "query", "hello"],
@@ -542,6 +413,28 @@ mod tests {
         match after.command {
             Command::Mem { agent, .. } => assert_eq!(agent.as_deref(), Some("agent-a")),
             other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_pause_and_resume_parse_ids() {
+        for (name, expected_resume) in [("pause", false), ("resume", true)] {
+            let cli = Cli::try_parse_from(["kairo", "agent", name, "agent-a"]).expect("valid");
+            match cli.command {
+                Command::Agent {
+                    action: AgentCommand::Pause { id },
+                } => {
+                    assert_eq!(id, "agent-a");
+                    assert!(!expected_resume);
+                }
+                Command::Agent {
+                    action: AgentCommand::Resume { id },
+                } => {
+                    assert_eq!(id, "agent-a");
+                    assert!(expected_resume);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
         }
     }
 }

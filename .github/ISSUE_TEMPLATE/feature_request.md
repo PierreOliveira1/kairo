@@ -22,8 +22,9 @@ Other approaches you considered and why they are less suitable.
 
 ## Impact
 
-Who benefits, and what changes for existing users? Note any security, sandbox,
-vault, or compatibility implications.
+Who benefits, and what changes for existing users? Note any security or
+compatibility implications. When relevant, describe the impact on events,
+schedules, wake delivery, memory, triage, hygiene, or IPC.
 
 ## Additional context
 

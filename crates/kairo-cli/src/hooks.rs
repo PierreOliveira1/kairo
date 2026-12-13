@@ -10,16 +10,16 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 use kairo_core::now_epoch_ms;
 use kairo_ipc::HOOK_TIMEOUT_SECS;
-use kairo_sandbox::{configure_process_group, wait_child_killing_group, KillProcessGroupOnDrop};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+use crate::process::{configure_process_group, wait_child_killing_group, KillProcessGroupOnDrop};
 
 const MAX_HOOK_ERROR_CHARS: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookEvent {
-    ApprovalNeeded,
     Escalation,
     BudgetExceeded,
     RunFailed,
@@ -29,7 +29,6 @@ pub enum HookEvent {
 impl HookEvent {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::ApprovalNeeded => "on_approval_needed",
             Self::Escalation => "on_escalation",
             Self::BudgetExceeded => "on_budget_exceeded",
             Self::RunFailed => "on_run_failed",
@@ -181,7 +180,6 @@ mod tests {
 
     #[test]
     fn hook_event_names_are_stable() {
-        assert_eq!(HookEvent::ApprovalNeeded.as_str(), "on_approval_needed");
         assert_eq!(HookEvent::Escalation.as_str(), "on_escalation");
         assert_eq!(HookEvent::BudgetExceeded.as_str(), "on_budget_exceeded");
         assert_eq!(HookEvent::RunFailed.as_str(), "on_run_failed");
@@ -196,16 +194,16 @@ mod tests {
 
         dispatch_hook(
             &target,
-            HookEvent::ApprovalNeeded,
-            json!({"approval_id": "apr_1", "tool": "git"}),
+            HookEvent::Escalation,
+            json!({"run_id": "run_1", "tool": "git"}),
         )
         .await
         .expect("shell hook");
 
         let raw = std::fs::read_to_string(&capture).expect("read captured stdin");
         let envelope: Value = serde_json::from_str(&raw).expect("JSON envelope");
-        assert_eq!(envelope["event"], "on_approval_needed");
-        assert_eq!(envelope["payload"]["approval_id"], "apr_1");
+        assert_eq!(envelope["event"], "on_escalation");
+        assert_eq!(envelope["payload"]["run_id"], "run_1");
         assert_eq!(envelope["payload"]["tool"], "git");
         assert!(envelope["timestamp_ms"].as_i64().is_some_and(|ts| ts > 0));
     }

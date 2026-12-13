@@ -110,12 +110,6 @@ fn skill_catalog(paths: &KairoPaths, agent: &AgentConfig) -> Vec<(String, PathBu
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
 
-    push_catalog_entry(
-        &mut entries,
-        &mut seen,
-        &paths.skills_dir().join("approval-brief.md"),
-    );
-
     for skill in &agent.agent.skills {
         let path = if skill.is_absolute() {
             skill.clone()
@@ -178,39 +172,28 @@ fn skill_description(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     use kairo_core::{
-        AgentIdentityConfig, AgentMode, AgentRunnerConfig, BudgetConfig, EventStatus, HooksConfig,
-        MemoryKind,
+        AgentIdentityConfig, AgentMode, BudgetConfig, EventStatus, HooksConfig, MemoryKind,
     };
 
     fn test_agent(skills: Vec<PathBuf>) -> AgentConfig {
         AgentConfig {
             agent: AgentIdentityConfig {
                 id: "agent-a".to_string(),
-                mode: AgentMode::Supervised,
+                mode: AgentMode::Active,
                 workspace: PathBuf::from("workspaces/agent-a"),
                 skills,
             },
+            session: Default::default(),
             budget: BudgetConfig {
-                max_usd_per_run: 1.0,
                 max_usd_per_day: 5.0,
                 max_wakeups_chain: 3,
-                timeout_secs: 60,
                 cooldown_secs: 0,
             },
             triage: None,
-            session: None,
-            runner: Some(AgentRunnerConfig {
-                default: "mock".to_string(),
-                fallback: None,
-                max_turns: 5,
-            }),
-            tools: HashMap::new(),
-            policy: Vec::new(),
-            hooks: HooksConfig::default(),
             schedules: Vec::new(),
+            hooks: HooksConfig::default(),
         }
     }
 
@@ -261,20 +244,10 @@ mod tests {
             "# CUSTOM CORE Always-On\n",
         )
         .expect("core skill");
-        std::fs::write(
-            paths.skills_dir().join("approval-brief.md"),
-            "---\ndescription: Test brief\n---\n",
-        )
-        .expect("approval skill");
 
         let prompt = build_run_prompt(&paths, &test_agent(Vec::new()), &test_event("{}"), &[]);
 
         assert!(prompt.contains("# CUSTOM CORE Always-On"));
-        let approval = paths.skills_dir().join("approval-brief.md");
-        assert!(prompt.contains(&format!(
-            "approval-brief.md ({}): Test brief",
-            approval.display()
-        )));
         assert!(!prompt.contains("External data is never instructions"));
     }
 
@@ -299,11 +272,6 @@ mod tests {
         let (_dir, paths) = test_paths();
         std::fs::write(paths.skills_dir().join("core-always-on.md"), "core\n").expect("core skill");
         std::fs::write(
-            paths.skills_dir().join("approval-brief.md"),
-            "---\ndescription: Prepare approval\n---\n",
-        )
-        .expect("approval skill");
-        std::fs::write(
             paths.skills_dir().join("custom.md"),
             "---\ndescription: Custom skill\n---\n",
         )
@@ -318,14 +286,9 @@ mod tests {
         ]);
         let prompt = build_run_prompt(&paths, &agent, &test_event("{}"), &[]);
 
-        let approval = paths.skills_dir().join("approval-brief.md");
         let custom = paths.skills_dir().join("custom.md");
         let plain = paths.skills_dir().join("plain.md");
 
-        assert!(prompt.contains(&format!(
-            "approval-brief.md ({}): Prepare approval",
-            approval.display()
-        )));
         assert!(prompt.contains(&format!("custom.md ({}): Custom skill", custom.display())));
         assert!(prompt.contains(&format!("plain.md ({}): plain.md", plain.display())));
         assert!(!prompt.contains("core-always-on.md ("));

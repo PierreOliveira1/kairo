@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use kairo_core::{EventRecord, KairoPaths};
-use kairo_sandbox::{configure_process_group, wait_child_killing_group, KillProcessGroupOnDrop};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+use crate::process::{configure_process_group, wait_child_killing_group, KillProcessGroupOnDrop};
 
 pub const WAKE_TIMEOUT_SECS: u64 = 15;
 

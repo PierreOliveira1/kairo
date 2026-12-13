@@ -1,5 +1,5 @@
 //! `memory-hygiene` routine: expires TTLs and consolidates duplicate memories
-//! with a cheap runner, recording the agent run and digest.
+//! with the optional `[llm]` model, recording the run and the agent digest.
 
 use std::collections::HashSet;
 use std::fs;
@@ -7,15 +7,16 @@ use std::fs;
 use anyhow::Context;
 use kairo_core::{
     now_epoch_ms, utc_start_of_day_ms, AgentConfig, GlobalConfig, KairoPaths, MemoryKind,
-    MemoryRecord, RunStage, RunStatus, RunnerSpec, RunnersConfig,
+    MemoryRecord, RunStage, RunStatus,
 };
 use kairo_db::{DbHandle, NewMemory, NewStandaloneRun};
-use kairo_runners::{execute_openai_compat, extract_json_body, HttpRunRequest, UsageMetrics};
 use serde_json::{json, Value};
 
 use crate::hooks::{dispatch_hook_best_effort, HookEvent};
+use crate::llm::{
+    execute_openai_compat, extract_json_body, LlmRequest, LlmUsage, OpenAiCompatConfig,
+};
 use crate::prompt::escape_untrusted_delimiters;
-use crate::tools::open_vault_if_needed;
 
 /// Embedded hygiene skill used as a fallback when the home has no file.
 pub const MEMORY_HYGIENE_SKILL: &str = include_str!("../../../skills/memory-hygiene.md");
@@ -50,7 +51,6 @@ pub async fn run_memory_hygiene(
     paths: &KairoPaths,
     db: &DbHandle,
     global: &GlobalConfig,
-    runners: &RunnersConfig,
     agent: &AgentConfig,
     now_ms: i64,
 ) -> anyhow::Result<HygieneReport> {
@@ -69,45 +69,10 @@ pub async fn run_memory_hygiene(
         .await
         .context("list recent memories for hygiene")?;
 
-    let runner_name = global
-        .daemon
-        .hygiene_runner
-        .as_deref()
-        .or_else(|| agent.triage.as_ref().map(|triage| triage.runner.as_str()));
-
-    let Some(runner_name) = runner_name else {
-        return Ok(report(
-            agent_id,
-            expired_archived,
-            0,
-            0,
-            0.0,
-            "no hygiene runner configured",
-        ));
-    };
-
-    let Some(RunnerSpec::OpenaiCompat {
-        base_url,
-        api_key_secret,
-        model,
-        price_in_per_mtok,
-        price_out_per_mtok,
-    }) = runners.runners.get(runner_name)
-    else {
-        tracing::warn!(
-            runner = %runner_name,
-            agent_id = %agent_id,
-            "hygiene runner missing or not openai_compat"
-        );
-        return Ok(report(
-            agent_id,
-            expired_archived,
-            0,
-            0,
-            0.0,
-            "hygiene runner unavailable",
-        ));
-    };
+    let llm = global
+        .llm
+        .as_ref()
+        .context("memory hygiene requires [llm] in config.toml")?;
 
     if recent.len() < 2 {
         return Ok(report(
@@ -138,12 +103,11 @@ pub async fn run_memory_hygiene(
         ));
     }
 
-    let vault = open_vault_if_needed(paths, std::slice::from_ref(api_key_secret))
-        .context("open hygiene vault")?;
-    let api_key = vault
-        .as_ref()
-        .and_then(|vault| vault.get(api_key_secret))
-        .with_context(|| format!("secret '{api_key_secret}' missing from the hygiene vault"))?;
+    let api_key = std::env::var(&llm.api_key_env)
+        .with_context(|| format!("read the model key from {}", llm.api_key_env))?;
+    if api_key.trim().is_empty() {
+        anyhow::bail!("the model key in {} is empty", llm.api_key_env);
+    }
 
     let skill = fs::read_to_string(paths.skills_dir().join("memory-hygiene.md"))
         .unwrap_or_else(|_| MEMORY_HYGIENE_SKILL.to_string());
@@ -153,25 +117,24 @@ pub async fn run_memory_hygiene(
         escape_untrusted_delimiters(&memories_payload(&agent_id, &recent)?)
     );
 
-    let request = HttpRunRequest {
+    let request = LlmRequest {
         system_prompt,
         user_prompt,
         model_override: None,
         json_mode: true,
-        timeout_secs: agent.budget.timeout_secs.min(HYGIENE_TIMEOUT_SECS),
+        timeout_secs: HYGIENE_TIMEOUT_SECS,
         max_tokens: Some(HYGIENE_MAX_TOKENS),
+    };
+    let config = OpenAiCompatConfig {
+        base_url: llm.base_url.clone(),
+        api_key,
+        model: llm.model.clone(),
+        price_in_per_mtok: llm.price_in_per_mtok,
+        price_out_per_mtok: llm.price_out_per_mtok,
     };
 
     let started_at = now_epoch_ms();
-    let result = execute_openai_compat(
-        base_url,
-        api_key,
-        model,
-        *price_in_per_mtok,
-        *price_out_per_mtok,
-        &request,
-    )
-    .await;
+    let result = execute_openai_compat(&config, &request).await;
     let finished_at = now_epoch_ms();
 
     let output = match result {
@@ -179,21 +142,19 @@ pub async fn run_memory_hygiene(
         Err(error) => {
             tracing::warn!(
                 %error,
-                runner = %runner_name,
                 agent_id = %agent_id,
-                "hygiene runner failed"
+                "hygiene model request failed"
             );
             record_failed_hygiene_run(
                 db,
                 &agent_id,
-                runner_name,
-                &UsageMetrics::default(),
+                &LlmUsage::default(),
                 &error.to_string(),
                 started_at,
                 finished_at,
             )
             .await;
-            return Err(anyhow::Error::new(error)).context("run hygiene runner");
+            return Err(anyhow::Error::new(error)).context("run hygiene model request");
         }
     };
 
@@ -202,14 +163,12 @@ pub async fn run_memory_hygiene(
         Err(error) => {
             tracing::warn!(
                 %error,
-                runner = %runner_name,
                 agent_id = %agent_id,
                 "invalid hygiene response"
             );
             record_failed_hygiene_run(
                 db,
                 &agent_id,
-                runner_name,
                 &output.usage,
                 &error.to_string(),
                 started_at,
@@ -225,14 +184,12 @@ pub async fn run_memory_hygiene(
         Err(error) => {
             tracing::warn!(
                 %error,
-                runner = %runner_name,
                 agent_id = %agent_id,
                 "invalid hygiene plan"
             );
             record_failed_hygiene_run(
                 db,
                 &agent_id,
-                runner_name,
                 &output.usage,
                 &error.to_string(),
                 started_at,
@@ -256,7 +213,6 @@ pub async fn run_memory_hygiene(
             record_failed_hygiene_run(
                 db,
                 &agent_id,
-                runner_name,
                 &output.usage,
                 &error.to_string(),
                 started_at,
@@ -278,7 +234,7 @@ pub async fn run_memory_hygiene(
         agent_id: agent_id.clone(),
         event_id: None,
         entity_id: None,
-        runner_name: runner_name.to_string(),
+        runner_name: "llm".to_string(),
         stage: RunStage::Hygiene,
         status: RunStatus::Done,
         tokens_in: output.usage.tokens_in,
@@ -550,8 +506,7 @@ fn report(
 async fn record_failed_hygiene_run(
     db: &DbHandle,
     agent_id: &str,
-    runner_name: &str,
-    usage: &UsageMetrics,
+    usage: &LlmUsage,
     error_text: &str,
     started_at: i64,
     finished_at: i64,
@@ -560,7 +515,7 @@ async fn record_failed_hygiene_run(
         agent_id: agent_id.to_string(),
         event_id: None,
         entity_id: None,
-        runner_name: runner_name.to_string(),
+        runner_name: "llm".to_string(),
         stage: RunStage::Hygiene,
         status: RunStatus::Failed,
         tokens_in: usage.tokens_in,

@@ -13,15 +13,6 @@ pub enum DbError {
     #[error("lease lost for run '{run_id}'")]
     LeaseLost { run_id: String },
 
-    #[error("approval '{id}' not found")]
-    ApprovalNotFound { id: String },
-
-    #[error("approval '{id}' is not pending (status: {status})")]
-    ApprovalNotPending { id: String, status: String },
-
-    #[error("approval '{id}' expired")]
-    ApprovalExpired { id: String },
-
     #[error("invalid data: {0}")]
     InvalidData(String),
 

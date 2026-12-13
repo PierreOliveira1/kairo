@@ -20,9 +20,8 @@ A clear and concise description of the bug.
 
 ## Configuration
 
-Relevant `config.toml`, `runners.toml`, and `agent.toml` sections, with secrets
-and credentials removed. Do not paste vault contents, API keys, tokens, or
-private payloads.
+Relevant `config.toml` and `agent.toml` sections, with secrets and credentials
+removed. Do not paste API keys, tokens, or private payloads.
 
 ## Steps to reproduce
 
@@ -45,5 +44,5 @@ on Linux; `~/Library/Logs/kairo.log` on macOS.
 
 ## Additional context
 
-Anything else that helps reproduce the issue, including whether Landlock was
-active on Linux.
+Anything else that helps reproduce the issue, including whether the daemon and
+the live session were running.

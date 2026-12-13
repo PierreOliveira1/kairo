@@ -1,7 +1,15 @@
-# Kairo — project conventions
+# Kairo - project conventions
 
 Always-on autonomy kernel in Rust + SQLite (WAL/FTS5). This document applies to
 the whole workspace and complements the global `AGENTS.md`.
+
+## Project shape
+
+- Four crates: `kairo-core` (domain and configuration), `kairo-db` (SQLite),
+  `kairo-ipc` (Unix socket protocol), and `kairo-cli` (daemon and CLI).
+- Session-First: a live harness claims work with `kairo next` or `kairo wait`;
+  Kairo schedules and records the work but never spawns or sandboxes the
+  harness.
 
 ## Rust
 
@@ -16,11 +24,11 @@ the whole workspace and complements the global `AGENTS.md`.
 
 - Never use `/bin/sh -c` (or any shell) to run external tools.
 - Always use `Command::new(bin).args(argv)` with arguments already split.
-- The only operator-configured shell exceptions are `hooks` shell targets,
-  `triage.prefilter_cmd`, and `session.wake_cmd`; they run with `env_clear()`.
-  `session.wake_cmd` may substitute only `{{agent_id}}` (validated); event
-  metadata travels through environment variables and stdin JSON, never through
-  the command string.
+- The only operator-configured shell exceptions are `session.wake_cmd`, `hooks`
+  shell targets, and `triage.prefilter_cmd`; they run with `env_clear()` and
+  their own process group (`setsid`/`killpg`). Only `session.wake_cmd`
+  substitutes `{{agent_id}}` (validated); event metadata never enters the
+  command string.
 - Do not add new dependencies without prior agreement.
 
 ## Tests and lint

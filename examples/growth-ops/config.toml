@@ -5,5 +5,10 @@ heartbeat_secs = 20
 max_concurrent_runs = 4
 log_format = "json"
 hygiene_cron = "0 3 * * *"
-hygiene_runner = "cheap"
-max_tool_output_bytes = 8192
+
+[llm]
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+model = "openai/gpt-4.1-mini"
+price_in_per_mtok = 0.4
+price_out_per_mtok = 1.6

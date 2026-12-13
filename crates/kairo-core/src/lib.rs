@@ -9,9 +9,9 @@ pub mod time;
 
 pub use config::{
     load_agent, load_all_agents, load_global_config, load_runners_config, AgentConfig,
-    AgentIdentityConfig, AgentRunnerConfig, BudgetConfig, DaemonConfig, GlobalConfig, HooksConfig,
-    KairoPaths, PolicyRule, RunnerSpec, RunnersConfig, SessionConfig, SessionDelivery, ToolConfig,
-    TriageConfig, UsageParserKind,
+    AgentIdentityConfig, AgentRunnerConfig, AgentScheduleConfig, BudgetConfig, DaemonConfig,
+    GlobalConfig, HooksConfig, KairoPaths, PolicyRule, RunnerSpec, RunnersConfig, SessionConfig,
+    SessionDelivery, ToolConfig, TriageConfig, UsageParserKind,
 };
 pub use domain::{
     now_epoch_ms, AgentMode, ApprovalRecord, ApprovalStatus, EntityLock, EventRecord, EventStatus,

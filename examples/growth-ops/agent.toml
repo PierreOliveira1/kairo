@@ -25,6 +25,13 @@ lease_secs = 300
 # fallback = "opencode"
 # max_turns = 20
 
+# Proactive pulse: the daemon syncs this entry at startup.
+[[schedules]]
+id = "daily-pipeline-check"
+cron = "0 13 * * 1-5"
+event_type = "proactive_check"
+reason = "Review stalled leads and open campaigns"
+
 [triage]
 runner = "cheap"
 model = "gpt-4.1-mini"

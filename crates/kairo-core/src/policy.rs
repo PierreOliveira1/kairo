@@ -434,6 +434,7 @@ mod tests {
                 .collect::<HashMap<_, _>>(),
             policy,
             hooks: HooksConfig::default(),
+            schedules: Vec::new(),
         }
     }
 

@@ -174,6 +174,28 @@ variables and stdin JSON, never through shell interpolation, with a cleared
 environment and process-group cleanup. See
 [security](docs/security.md#session-first-security).
 
+### Proactive schedules
+
+An agent can declare cron pulses directly in `agent.toml`, so it starts
+proactive without an external `kairo emit`:
+
+```toml
+[[schedules]]
+id = "daily-pipeline-check"
+cron = "0 13 * * 1-5"
+event_type = "proactive_check"
+reason = "Review stalled leads and open campaigns"
+```
+
+At startup the daemon syncs each entry into SQLite in every delivery mode, with
+the deterministic ID `cfg:<agent_id>:<schedule_id>` and `wakeup_depth = 0`, so
+the pulse does not consume the agent's wakeup chain. Sync is idempotent:
+unchanged entries keep their next run, and removing an entry then restarting
+disables only that `cfg:*` schedule; `sch_*` schedules created with
+`kairo schedule add` are preserved. `kairo schedule cancel` refuses `cfg:*` IDs
+with `forbidden`. See
+[Configuration](docs/configuration.md#proactive-schedules).
+
 ### Optional: headless runner (`delivery = "cli"`)
 
 The pre-F6 per-event model remains available. It requires `[runner]`:

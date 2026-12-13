@@ -188,6 +188,8 @@ pub struct AgentConfig {
     pub policy: Vec<PolicyRule>,
     #[serde(default)]
     pub hooks: HooksConfig,
+    #[serde(default)]
+    pub schedules: Vec<AgentScheduleConfig>,
 }
 
 impl AgentConfig {
@@ -210,6 +212,25 @@ impl AgentConfig {
             },
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentScheduleConfig {
+    pub id: String,
+    pub cron: String,
+    pub event_type: String,
+    #[serde(default)]
+    pub entity: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub payload_json: Option<String>,
+    #[serde(default = "default_schedule_enabled")]
+    pub enabled: bool,
+}
+
+fn default_schedule_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -250,6 +271,8 @@ pub enum SessionDelivery {
 }
 
 pub const MAX_SESSION_LEASE_SECS: u64 = 86_400;
+
+const MAX_AGENT_SCHEDULE_PAYLOAD_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -399,6 +422,7 @@ pub fn load_agent(path: &Path) -> Result<AgentConfig, CoreError> {
     validate_agent_workspace(&config, path)?;
     validate_agent_limits(&config, path)?;
     validate_agent_session(&config, path)?;
+    validate_agent_schedules(&config, path)?;
     validate_agent_policy(&config, path)?;
     validate_agent_tools(&config, path)?;
     Ok(config)
@@ -536,6 +560,63 @@ fn validate_agent_session(config: &AgentConfig, source: &Path) -> Result<(), Cor
     }
 
     Ok(())
+}
+
+fn validate_agent_schedules(config: &AgentConfig, source: &Path) -> Result<(), CoreError> {
+    let mut seen = HashSet::new();
+
+    for (index, schedule) in config.schedules.iter().enumerate() {
+        if !is_valid_schedule_id(&schedule.id) {
+            return Err(CoreError::InvalidConfig(format!(
+                "invalid schedules[{index}].id '{}' in {} (use 1..=64 characters A-Za-z0-9_-)",
+                schedule.id,
+                source.display()
+            )));
+        }
+        if !seen.insert(schedule.id.to_ascii_lowercase()) {
+            return Err(CoreError::InvalidConfig(format!(
+                "duplicate schedule id (case-insensitive) '{}' in {}",
+                schedule.id,
+                source.display()
+            )));
+        }
+        next_cron_epoch_ms(&schedule.cron, now_epoch_ms()).map_err(|error| {
+            CoreError::InvalidConfig(format!(
+                "invalid schedules[{index}].cron '{}' in {}: {error}",
+                schedule.cron,
+                source.display()
+            ))
+        })?;
+        if schedule.event_type.trim().is_empty() {
+            return Err(CoreError::InvalidConfig(format!(
+                "schedules[{index}].event_type must not be empty in {}",
+                source.display()
+            )));
+        }
+        if let Some(payload_json) = &schedule.payload_json {
+            serde_json::from_str::<serde_json::Value>(payload_json).map_err(|error| {
+                CoreError::InvalidConfig(format!(
+                    "invalid schedules[{index}].payload_json in {}: {error}",
+                    source.display()
+                ))
+            })?;
+            if payload_json.len() > MAX_AGENT_SCHEDULE_PAYLOAD_BYTES {
+                return Err(CoreError::InvalidConfig(format!(
+                    "schedules[{index}].payload_json exceeds {MAX_AGENT_SCHEDULE_PAYLOAD_BYTES} bytes in {}",
+                    source.display()
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn is_valid_schedule_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 fn validate_agent_policy(config: &AgentConfig, source: &Path) -> Result<(), CoreError> {
@@ -1427,5 +1508,106 @@ real_bin = "/usr/bin/git"
         let result = load_all_agents(&dir.path().join("agents"));
 
         assert!(matches!(result, Err(CoreError::TomlParse(_))));
+    }
+
+    #[test]
+    fn agent_accepts_config_schedules_with_five_and_six_field_crons() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent.toml");
+        write(
+            &path,
+            format!(
+                "{AGENT_TOML}\n[[schedules]]\nid = \"five\"\ncron = \"*/5 * * * *\"\nevent_type = \"timer\"\nentity = \"lead:1\"\nreason = \"five\"\n\n[[schedules]]\nid = \"six\"\ncron = \"0 */5 * * * *\"\nevent_type = \"timer\"\npayload_json = '{{\"ok\":true}}'\n"
+            ),
+        );
+
+        let config = load_agent(&path).expect("valid config schedules");
+
+        assert_eq!(config.schedules.len(), 2);
+        assert_eq!(config.schedules[0].id, "five");
+        assert_eq!(config.schedules[0].entity.as_deref(), Some("lead:1"));
+        assert_eq!(config.schedules[0].reason.as_deref(), Some("five"));
+        assert!(config.schedules[0].enabled);
+        assert_eq!(config.schedules[1].id, "six");
+        assert_eq!(
+            config.schedules[1].payload_json.as_deref(),
+            Some("{\"ok\":true}")
+        );
+    }
+
+    #[test]
+    fn agent_rejects_invalid_config_schedule_ids_and_duplicates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent.toml");
+
+        for id in ["", "bad id", "a/b", "a:b", "a".repeat(65).as_str()] {
+            write(
+                &path,
+                format!(
+                    "{AGENT_TOML}\n[[schedules]]\nid = \"{id}\"\ncron = \"* * * * *\"\nevent_type = \"timer\"\n"
+                ),
+            );
+            assert!(
+                matches!(load_agent(&path), Err(CoreError::InvalidConfig(_))),
+                "id '{id}' should be rejected"
+            );
+        }
+
+        write(
+            &path,
+            format!(
+                "{AGENT_TOML}\n[[schedules]]\nid = \"Pulse\"\ncron = \"* * * * *\"\nevent_type = \"timer\"\n\n[[schedules]]\nid = \"pulse\"\ncron = \"* * * * *\"\nevent_type = \"timer\"\n"
+            ),
+        );
+        assert!(matches!(
+            load_agent(&path),
+            Err(CoreError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn agent_rejects_invalid_config_schedule_cron_event_type_and_payload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent.toml");
+
+        for (cron, event_type, payload) in [
+            ("not a cron", "timer", None),
+            ("61 * * * *", "timer", None),
+            ("* * * * *", "   ", None),
+            ("* * * * *", "timer", Some("{not json}")),
+        ] {
+            let payload_line = payload
+                .map(|payload| format!("payload_json = '{payload}'\n"))
+                .unwrap_or_default();
+            write(
+                &path,
+                format!(
+                    "{AGENT_TOML}\n[[schedules]]\nid = \"pulse\"\ncron = \"{cron}\"\nevent_type = \"{event_type}\"\n{payload_line}"
+                ),
+            );
+            assert!(
+                matches!(load_agent(&path), Err(CoreError::InvalidConfig(_))),
+                "cron '{cron}', event_type '{event_type}', payload {payload:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_rejects_config_schedule_payloads_above_the_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent.toml");
+        let payload = format!("\"{}\"", "x".repeat(MAX_AGENT_SCHEDULE_PAYLOAD_BYTES));
+
+        write(
+            &path,
+            format!(
+                "{AGENT_TOML}\n[[schedules]]\nid = \"big\"\ncron = \"* * * * *\"\nevent_type = \"timer\"\npayload_json = '{payload}'\n"
+            ),
+        );
+
+        assert!(matches!(
+            load_agent(&path),
+            Err(CoreError::InvalidConfig(_))
+        ));
     }
 }

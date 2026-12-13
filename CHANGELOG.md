@@ -133,6 +133,24 @@ on Rust and SQLite.
 - Documentation rewritten around the Session-First flow, with the headless
   `cli` mode documented as the optional path.
 
+#### Declarative proactive schedules (F7)
+
+- New repeatable `[[schedules]]` block in `agent.toml` with `id`, `cron`,
+  `event_type`, optional `entity`, `reason`, `payload_json`, and `enabled`
+  (default `true`).
+- The daemon syncs config schedules at startup with deterministic
+  `cfg:<agent_id>:<schedule_id>` IDs and `wakeup_depth = 0`. Sync is
+  idempotent: unchanged entries keep `next_run_at`, and new, cron-changed, or
+  re-enabled entries get a new one.
+- Removing an entry and restarting disables (`enabled = 0`) only that `cfg:*`
+  schedule; `sch_*` schedules created by the agent are preserved.
+- `kairo schedule cancel` rejects `cfg:*` IDs with `forbidden`, so an agent
+  cannot silence a proactive pulse configured by the operator.
+- Validation covers schedule IDs (`1..=64`, `[A-Za-z0-9_-]`, unique ignoring
+  case), cron expressions (5/6/7 UTC fields), non-empty event types, and
+  `payload_json` (valid JSON, at most 16 KiB).
+- `examples/growth-ops` ships a `daily-pipeline-check` weekday pulse.
+
 ### Security
 
 - No shell for external tools; hooks, triage prefilter, and

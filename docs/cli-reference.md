@@ -237,10 +237,17 @@ syntax as TTL (`1s`, `15m`, `24h`). `--cron` accepts 5, 6, or 7 fields in UTC.
 
 Output: `id=<schedule_id> next_run_at=<epoch_ms>`.
 
+Schedules created here use `sch_*` IDs. Declarative schedules from
+`agent.toml` use `cfg:*` IDs and are managed by the operator.
+
 #### `kairo schedule cancel`
 
 `kairo schedule cancel <ID> [--agent <AGENT_ID>]` disables an enabled schedule
 of the run's agent. Output: `id=<id> status=cancelled`.
+
+IDs starting with `cfg:` are operator configuration and cannot be cancelled
+over IPC; the daemon returns `forbidden`. Edit `agent.toml` and restart the
+daemon to remove that pulse.
 
 #### `kairo schedule list`
 
@@ -248,7 +255,8 @@ of the run's agent. Output: `id=<id> status=cancelled`.
 kairo schedule list [--agent <AGENT_ID>]
 ```
 
-Lists enabled schedules of the run's agent, ordered by `next_run_at`. Output is
+Lists enabled schedules of the run's agent, ordered by `next_run_at`. Config
+schedules appear with their `cfg:<agent_id>:<schedule_id>` ID. Output is
 `no schedules` or a table:
 
 ```

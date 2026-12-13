@@ -95,6 +95,11 @@ the session can do through the daemon.
   through the same policy engine, vault injection, rate limits, and SHA-256
   approvals as tool shims. The session cannot point `kairo exec` at an
   undeclared binary.
+- **Config schedules.** `[[schedules]]` entries are operator configuration. The
+  daemon owns their `cfg:*` IDs and rejects `kairo schedule cancel` for them
+  with `forbidden`, so an agent cannot silence a proactive pulse through IPC. A
+  pulse only enqueues an event; the agent still has to claim it and act within
+  policy.
 - **Vault.** Secrets are decrypted by the daemon at execution time and injected
   only into the tool process. A session never needs the vault passphrase. If
   the session runs as the same UID and can read `vault.enc` and the key file,

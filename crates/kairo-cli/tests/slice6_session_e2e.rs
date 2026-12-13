@@ -166,7 +166,14 @@ async fn pull_session_round_trip_uses_private_token_and_blocks_parallel_claims()
     .await;
     assert_success(emit);
 
-    let next = assert_success(run_kairo(paths.home(), &["next", "--agent", "example"], &[]).await);
+    let next = assert_success(
+        run_kairo(
+            paths.home(),
+            &["wait", "--agent", "example", "--timeout", "5s"],
+            &[],
+        )
+        .await,
+    );
     let first_run = extract_value(&next, "run_id").expect("run_id in next output");
     assert!(first_run.starts_with("run_"));
     assert!(next.contains("lease_secs=300"));
@@ -533,7 +540,14 @@ effect = "ask"
     );
     assert!(finish.contains("more_events=1"), "output: {finish}");
 
-    let next = assert_success(run_kairo(paths.home(), &["next", "--agent", "example"], &[]).await);
+    let next = assert_success(
+        run_kairo(
+            paths.home(),
+            &["wait", "--agent", "example", "--timeout", "5s"],
+            &[],
+        )
+        .await,
+    );
     assert!(
         next.contains("event_type: approval_executed"),
         "output: {next}"
@@ -1157,6 +1171,85 @@ timeout_secs = 30
         )
         .await,
     );
+
+    stop_daemon(daemon).await;
+}
+
+#[tokio::test]
+async fn proactive_config_schedule_wakes_agent_without_manual_emit() {
+    let (dir, paths) = init_home().await;
+    let wake_count = dir.path().join("proactive-wakes");
+    let wake_cmd = format!(
+        "printf 'wake\\n' >> '{}'; cat > /dev/null",
+        wake_count.display()
+    );
+    write_agent(
+        &paths,
+        "agent-proactive",
+        &format!(
+            r#"[agent]
+id = "agent-proactive"
+mode = "supervised"
+workspace = "workspaces/agent-proactive"
+skills = []
+
+[session]
+delivery = "wake"
+wake_cmd = "{wake_cmd}"
+wake_cooldown_secs = 0
+lease_secs = 300
+
+[budget]
+max_usd_per_run = 1.0
+max_usd_per_day = 5.0
+max_wakeups_chain = 3
+timeout_secs = 30
+
+[[schedules]]
+id = "pulse"
+cron = "* * * * * *"
+event_type = "proactive_check"
+reason = "Periodic check"
+"#
+        ),
+    );
+    let daemon = start_daemon(paths.home(), &paths, &[]).await;
+
+    wait_for_with_timeout(
+        || {
+            fs::read_to_string(&wake_count)
+                .map(|contents| contents.lines().count() >= 1)
+                .unwrap_or(false)
+        },
+        "proactive config schedule wake",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let next =
+        assert_success(run_kairo(paths.home(), &["next", "--agent", "agent-proactive"], &[]).await);
+    assert!(
+        next.contains("event_type: proactive_check"),
+        "output: {next}"
+    );
+    assert!(next.contains("wakeup_depth: 0"), "output: {next}");
+    assert!(next.contains("Periodic check"), "output: {next}");
+
+    let cancel = assert_failure(
+        run_kairo(
+            paths.home(),
+            &[
+                "schedule",
+                "--agent",
+                "agent-proactive",
+                "cancel",
+                "cfg:agent-proactive:pulse",
+            ],
+            &[],
+        )
+        .await,
+    );
+    assert!(cancel.contains("forbidden"), "output: {cancel}");
 
     stop_daemon(daemon).await;
 }

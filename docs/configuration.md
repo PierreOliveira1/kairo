@@ -8,7 +8,7 @@ Kairo reads three TOML sources from the Kairo home:
 ├── runners.toml         # runner catalog
 ├── agents/
 │   └── <agent-id>/
-│       └── agent.toml   # agent identity, budget, tools, policy, hooks
+│       └── agent.toml   # identity, budget, session, schedules, tools, policy, hooks
 ├── skills/
 ├── workspaces/
 ├── sessions/                # live session tokens (0700)
@@ -229,6 +229,49 @@ commands accept `--agent <id>` to resolve that token when `KAIRO_RUN_TOKEN` is
 not set. If `KAIRO_RUN_TOKEN` is present, it always wins, `--agent` is ignored,
 and `kairo next`, `kairo wait`, and admin commands are blocked.
 
+### Proactive schedules
+
+`agent.toml` may declare repeatable cron pulses:
+
+```toml
+[[schedules]]
+id = "daily-pipeline-check"
+cron = "0 13 * * 1-5"
+event_type = "proactive_check"
+entity = "team:growth"                  # optional
+reason = "Review stalled leads and open campaigns"
+payload_json = '{"source":"config"}'    # optional
+enabled = true                          # default
+```
+
+| Key | Required | Default | Rules |
+| --- | --- | --- | --- |
+| `id` | yes | — | 1–64 characters of `A-Z`, `a-z`, `0-9`, `_`, `-`; unique per agent ignoring case |
+| `cron` | yes | — | 5, 6, or 7 fields in UTC |
+| `event_type` | yes | — | Non-empty |
+| `entity` | no | absent | Entity scope for the event and its lock |
+| `reason` | no | absent | Added to an object payload that has no `reason` field |
+| `payload_json` | no | absent | Valid JSON, at most 16 KiB |
+| `enabled` | no | `true` | Whether the schedule is active |
+
+At startup, before firing due schedules, the daemon upserts every entry with the
+deterministic ID `cfg:<agent_id>:<schedule_id>`, `wakeup_depth = 0`, and no
+creating run. `wakeup_depth = 0` means config pulses do not count against
+`budget.max_wakeups_chain`.
+
+Sync is idempotent:
+
+- An enabled entry with the same `cron` keeps its existing `next_run_at`.
+- A new entry, a changed `cron`, or a re-enabled entry gets a new
+  `next_run_at`.
+- Removing an entry (or an entire agent directory) and restarting the daemon sets
+  `enabled = 0` on the orphaned `cfg:*` rows only. Schedules created with
+  `kairo schedule add` (`sch_*`) are preserved.
+- `kairo schedule cancel` refuses `cfg:*` IDs with `forbidden`; the operator
+  owns those pulses.
+
+`kairo schedule list` shows config schedules with their `cfg:*` IDs.
+
 ### Runner and triage
 
 ```toml
@@ -405,5 +448,8 @@ Hygiene runs on `daemon.hygiene_cron` (when configured) or on demand with
 - Session errors: an unknown `delivery`, `delivery = "wake"` without a
   non-empty `wake_cmd`, `delivery = "cli"` without `[runner]`, or
   `lease_secs` outside `10..=86400`.
+- Schedule errors: an invalid or duplicate `id`, an invalid cron expression, an
+  empty `event_type`, or a `payload_json` that is not valid JSON or exceeds
+  16 KiB.
 - `load_all_agents` reads directories in sorted order and ignores directories
   without `agent.toml`.

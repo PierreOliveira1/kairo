@@ -444,6 +444,7 @@ mod tests {
             tools: HashMap::new(),
             policy: Vec::new(),
             hooks: HooksConfig::default(),
+            schedules: Vec::new(),
         }
     }
 

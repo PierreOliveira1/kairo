@@ -8,10 +8,11 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 use kairo_core::{
     load_all_agents, load_global_config, load_runners_config, new_run_token, next_cron_epoch_ms,
-    now_epoch_ms, utc_start_of_day_ms, AgentConfig, AgentMode, AgentRunnerConfig, EventStatus,
-    GlobalConfig, KairoPaths, RunCompletion, RunStatus, RunnerSpec, RunnersConfig, SessionDelivery,
+    now_epoch_ms, utc_start_of_day_ms, AgentConfig, AgentMode, AgentRunnerConfig,
+    AgentScheduleConfig, EventStatus, GlobalConfig, KairoPaths, RunCompletion, RunStatus,
+    RunnerSpec, RunnersConfig, SessionDelivery,
 };
-use kairo_db::{ClaimedEvent, DbError, DbHandle};
+use kairo_db::{ClaimedEvent, ConfigScheduleSync, DbError, DbHandle};
 use kairo_ipc::IpcServer;
 use kairo_runners::{execute_cli_runner, RunOutput, RunRequest};
 use kairo_sandbox::{LandlockPolicy, RunSandbox};
@@ -106,6 +107,7 @@ impl Daemon {
     }
 
     async fn run_once_with_ipc(&self) -> anyhow::Result<usize> {
+        self.sync_all_config_schedules().await?;
         self.db
             .fire_due_schedules(now_epoch_ms())
             .await
@@ -177,6 +179,7 @@ impl Daemon {
     }
 
     pub async fn run_forever(&self) -> anyhow::Result<()> {
+        self.sync_all_config_schedules().await?;
         let (shutdown_ipc, ipc_server) = self.start_ipc_server()?;
         let context = Arc::new(self.execution_context());
         let semaphore = Arc::new(Semaphore::new(self.max_concurrency()));
@@ -311,6 +314,48 @@ impl Daemon {
             tracing::error!(%error, "IPC server task failed");
         }
 
+        Ok(())
+    }
+
+    async fn sync_all_config_schedules(&self) -> anyhow::Result<()> {
+        let now_ms = now_epoch_ms();
+        for (agent_id, agent) in &self.agents {
+            let mut schedules = Vec::with_capacity(agent.schedules.len());
+            for schedule in &agent.schedules {
+                let next_run_at =
+                    next_cron_epoch_ms(&schedule.cron, now_ms).with_context(|| {
+                        format!(
+                            "compute the next run for schedule '{}' of agent '{agent_id}'",
+                            schedule.id
+                        )
+                    })?;
+                let payload_json = config_schedule_payload(schedule).with_context(|| {
+                    format!(
+                        "build the payload for schedule '{}' of agent '{agent_id}'",
+                        schedule.id
+                    )
+                })?;
+                schedules.push(ConfigScheduleSync {
+                    id: format!("cfg:{agent_id}:{}", schedule.id),
+                    entity_id: schedule.entity.clone(),
+                    cron_expr: schedule.cron.clone(),
+                    next_run_at,
+                    event_type: schedule.event_type.clone(),
+                    payload_json,
+                    enabled: schedule.enabled,
+                });
+            }
+            self.db
+                .sync_config_schedules(agent_id.clone(), schedules, now_ms)
+                .await
+                .with_context(|| format!("sync config schedules for agent '{agent_id}'"))?;
+        }
+
+        let active_agents: HashSet<String> = self.agents.keys().cloned().collect();
+        self.db
+            .disable_orphan_config_schedules(active_agents)
+            .await
+            .context("disable config schedules for removed agents")?;
         Ok(())
     }
 
@@ -1180,6 +1225,28 @@ fn completion_for_triage(
     }
 }
 
+fn config_schedule_payload(schedule: &AgentScheduleConfig) -> anyhow::Result<String> {
+    let Some(raw) = schedule.payload_json.as_deref() else {
+        return Ok(match &schedule.reason {
+            Some(reason) => json!({"reason": reason}).to_string(),
+            None => "{}".to_string(),
+        });
+    };
+
+    let value: serde_json::Value =
+        serde_json::from_str(raw).context("parse the config schedule payload")?;
+    match value {
+        serde_json::Value::Object(mut map) => {
+            if let Some(reason) = &schedule.reason {
+                map.entry("reason".to_string())
+                    .or_insert_with(|| json!(reason));
+            }
+            Ok(serde_json::Value::Object(map).to_string())
+        }
+        other => Ok(other.to_string()),
+    }
+}
+
 fn runner_name_for_agent(config: &AgentConfig) -> String {
     config
         .runner
@@ -1428,6 +1495,7 @@ mod tests {
             tools: HashMap::new(),
             policy: Vec::new(),
             hooks: HooksConfig::default(),
+            schedules: Vec::new(),
         }
     }
 
@@ -1506,6 +1574,43 @@ mod tests {
         assert!(
             !extras.contains(&paths.home().to_path_buf()),
             "the whole home must never be exposed to the agent"
+        );
+    }
+
+    #[test]
+    fn config_schedule_payload_merges_reason_into_objects() {
+        let schedule = |payload_json: Option<&str>, reason: Option<&str>| AgentScheduleConfig {
+            id: "pulse".to_string(),
+            cron: "* * * * *".to_string(),
+            event_type: "timer".to_string(),
+            entity: None,
+            reason: reason.map(ToString::to_string),
+            payload_json: payload_json.map(ToString::to_string),
+            enabled: true,
+        };
+
+        assert_eq!(
+            config_schedule_payload(&schedule(None, None)).expect("empty payload"),
+            "{}"
+        );
+        assert_eq!(
+            config_schedule_payload(&schedule(None, Some("check"))).expect("reason payload"),
+            r#"{"reason":"check"}"#
+        );
+        assert_eq!(
+            config_schedule_payload(&schedule(Some(r#"{"kind":"pulse"}"#), Some("check")))
+                .expect("merged payload"),
+            r#"{"kind":"pulse","reason":"check"}"#
+        );
+        assert_eq!(
+            config_schedule_payload(&schedule(Some(r#"{"reason":"original"}"#), Some("check")))
+                .expect("existing reason payload"),
+            r#"{"reason":"original"}"#
+        );
+        assert_eq!(
+            config_schedule_payload(&schedule(Some(r#"["a","b"]"#), Some("check")))
+                .expect("array payload"),
+            r#"["a","b"]"#
         );
     }
 

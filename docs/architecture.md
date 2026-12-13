@@ -169,7 +169,7 @@ The schema has eight regular tables plus one FTS5 index:
 | `entity_locks` | One lease per lock key: holder run and `leased_until` |
 | `runs` | Executions for triage, execute, and hygiene: status, tokens, cost, summary, error, timestamps |
 | `memories` | Durable memories: agent/entity scope, kind, confidence, TTL, archive flag |
-| `schedules` | One-shot and cron schedules with payload, wakeup depth, and enabled flag |
+| `schedules` | One-shot and cron schedules with payload, wakeup depth, enabled flag, and origin (`sch_*` or `cfg:*`) |
 | `approvals` | Pending/decided tool approvals with immutable payload hash and result |
 | `tool_audit` | Tool decisions (`allow`, `ask`, `deny`, `rate_limited`), exit code, duration, rule |
 | `agent_overrides` | Persisted mode overrides per agent |
@@ -245,6 +245,22 @@ inserts an event with dedup key `sch:<schedule_id>:<next_run_at>`, then advances
 the cron expression or disables a one-shot. Cron expressions are evaluated in
 UTC and accept 5, 6, or 7 fields. For 5-field expressions, restricted day-of-month
 and day-of-week fields use Unix OR semantics.
+
+### Config schedules
+
+At daemon startup, before `fire_due_schedules`, the daemon upserts every
+`[[schedules]]` entry declared in `agent.toml`. Rows use the deterministic ID
+`cfg:<agent_id>:<schedule_id>`, `wakeup_depth = 0` (so they do not consume the
+agent's wakeup chain), and `created_by_run = NULL`.
+
+- An enabled row with the same `cron_expr` keeps its `next_run_at`.
+- New rows and rows whose cron changed or were re-enabled receive a new
+  `next_run_at`.
+- A `cfg:<agent_id>:*` row that no longer has a matching entry is set to
+  `enabled = 0`. Rows with `sch_*` IDs are never touched.
+
+`ScheduleCancel` rejects IDs starting with `cfg:` with `forbidden`; an agent
+cannot silence the operator's proactive pulse through IPC.
 
 ## Hygiene
 

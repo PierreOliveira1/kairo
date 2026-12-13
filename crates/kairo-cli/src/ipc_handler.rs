@@ -403,6 +403,13 @@ impl HandlerContext {
                     Err(response) => return response,
                 };
 
+                if schedule_id.starts_with("cfg:") {
+                    return IpcResponse::err(
+                        "forbidden",
+                        "operator-configured schedules cannot be cancelled by an agent",
+                    );
+                }
+
                 match self
                     .db
                     .cancel_schedule(Some(state.agent_id), schedule_id.clone())
@@ -1733,6 +1740,31 @@ mod tests {
         assert_eq!(error_code(cancel_b), "not_found");
     }
 
+    #[tokio::test]
+    async fn schedule_cancel_rejects_operator_config_schedules() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = DbHandle::open(&dir.path().join("k.db"))
+            .await
+            .expect("open database");
+        let registry = ActiveRunRegistry::default();
+        registry.register("rt_1".to_string(), state());
+        let handler = handler(
+            db,
+            registry,
+            KairoPaths::from_home(dir.path().join("home")),
+            Arc::new(HashMap::new()),
+        );
+
+        let response = handler
+            .handle(IpcRequest::ScheduleCancel {
+                run_token: "rt_1".to_string(),
+                schedule_id: "cfg:agent-a:pulse".to_string(),
+            })
+            .await;
+
+        assert_eq!(error_code(response), "forbidden");
+    }
+
     fn agent_without_tools() -> AgentConfig {
         AgentConfig {
             agent: kairo_core::AgentIdentityConfig {
@@ -1758,6 +1790,7 @@ mod tests {
             tools: HashMap::new(),
             policy: Vec::new(),
             hooks: kairo_core::HooksConfig::default(),
+            schedules: Vec::new(),
         }
     }
 

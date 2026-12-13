@@ -14,7 +14,7 @@ use kairo_core::{
     RunStatus, ScheduleRecord, ToolDecision,
 };
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, Value as SqlValue, ValueRef};
-use rusqlite::{params, Connection, Row, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::DbError;
@@ -87,6 +87,17 @@ pub struct NewSchedule {
     pub payload_json: String,
     pub wakeup_depth: i64,
     pub created_by_run: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigScheduleSync {
+    pub id: String,
+    pub entity_id: Option<String>,
+    pub cron_expr: String,
+    pub next_run_at: i64,
+    pub event_type: String,
+    pub payload_json: String,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -531,6 +542,31 @@ impl DbHandle {
             .await
     }
 
+    pub async fn sync_config_schedules(
+        &self,
+        agent_id: String,
+        schedules: Vec<ConfigScheduleSync>,
+        _now_ms: i64,
+    ) -> Result<usize, DbError> {
+        self.request(|reply| DbCommand::SyncConfigSchedules {
+            agent_id,
+            schedules,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn disable_orphan_config_schedules(
+        &self,
+        active_agents: HashSet<String>,
+    ) -> Result<usize, DbError> {
+        self.request(|reply| DbCommand::DisableOrphanConfigSchedules {
+            active_agents,
+            reply,
+        })
+        .await
+    }
+
     pub async fn cancel_schedule(
         &self,
         agent_id: Option<String>,
@@ -861,6 +897,15 @@ enum DbCommand {
     AddSchedule {
         schedule: NewSchedule,
         reply: oneshot::Sender<Result<String, DbError>>,
+    },
+    SyncConfigSchedules {
+        agent_id: String,
+        schedules: Vec<ConfigScheduleSync>,
+        reply: oneshot::Sender<Result<usize, DbError>>,
+    },
+    DisableOrphanConfigSchedules {
+        active_agents: HashSet<String>,
+        reply: oneshot::Sender<Result<usize, DbError>>,
     },
     CancelSchedule {
         agent_id: Option<String>,
@@ -1196,6 +1241,21 @@ fn writer_loop(mut connection: Connection, mut rx: mpsc::Receiver<DbCommand>) {
             }
             DbCommand::AddSchedule { schedule, reply } => {
                 let _ = reply.send(add_schedule_sync(&connection, &schedule));
+            }
+            DbCommand::SyncConfigSchedules {
+                agent_id,
+                schedules,
+                reply,
+            } => {
+                let result = sync_config_schedules_sync(&mut connection, &agent_id, &schedules);
+                let _ = reply.send(result);
+            }
+            DbCommand::DisableOrphanConfigSchedules {
+                active_agents,
+                reply,
+            } => {
+                let result = disable_orphan_config_schedules_sync(&mut connection, &active_agents);
+                let _ = reply.send(result);
             }
             DbCommand::CancelSchedule {
                 agent_id,
@@ -2272,6 +2332,124 @@ fn add_schedule_sync(connection: &Connection, schedule: &NewSchedule) -> Result<
         ],
     )?;
     Ok(id)
+}
+
+fn sync_config_schedules_sync(
+    connection: &mut Connection,
+    agent_id: &str,
+    schedules: &[ConfigScheduleSync],
+) -> Result<usize, DbError> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut synced = 0;
+    let mut current_ids = Vec::with_capacity(schedules.len());
+
+    for schedule in schedules {
+        current_ids.push(schedule.id.as_str());
+
+        let existing: Option<(Option<String>, bool, i64)> = tx
+            .query_row(
+                "SELECT cron_expr, enabled, next_run_at FROM schedules WHERE id = ?1",
+                params![schedule.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+
+        let next_run_at = match &existing {
+            Some((existing_cron, existing_enabled, existing_next_run_at))
+                if existing_cron.as_deref() == Some(schedule.cron_expr.as_str())
+                    && *existing_enabled
+                    && schedule.enabled =>
+            {
+                *existing_next_run_at
+            }
+            _ => schedule.next_run_at,
+        };
+
+        if existing.is_some() {
+            tx.execute(
+                "UPDATE schedules
+                 SET entity_id = ?2, cron_expr = ?3, next_run_at = ?4, event_type = ?5,
+                     payload_json = ?6, wakeup_depth = 0, enabled = ?7
+                 WHERE id = ?1",
+                params![
+                    schedule.id,
+                    schedule.entity_id,
+                    schedule.cron_expr,
+                    next_run_at,
+                    schedule.event_type,
+                    schedule.payload_json,
+                    schedule.enabled,
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO schedules (
+                    id, agent_id, entity_id, cron_expr, next_run_at, event_type,
+                    payload_json, wakeup_depth, enabled, created_by_run
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, NULL)",
+                params![
+                    schedule.id,
+                    agent_id,
+                    schedule.entity_id,
+                    schedule.cron_expr,
+                    next_run_at,
+                    schedule.event_type,
+                    schedule.payload_json,
+                    schedule.enabled,
+                ],
+            )?;
+        }
+        synced += 1;
+    }
+
+    let prefix = format!("cfg:{agent_id}:%");
+    let mut sql =
+        String::from("UPDATE schedules SET enabled = 0 WHERE agent_id = ?1 AND id LIKE ?2");
+    if !current_ids.is_empty() {
+        let placeholders = (0..current_ids.len())
+            .map(|index| format!("?{}", index + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        sql.push_str(&format!(" AND id NOT IN ({placeholders})"));
+    }
+
+    let mut values = Vec::with_capacity(2 + current_ids.len());
+    values.push(SqlValue::Text(agent_id.to_string()));
+    values.push(SqlValue::Text(prefix));
+    for id in &current_ids {
+        values.push(SqlValue::Text((*id).to_string()));
+    }
+    tx.execute(&sql, rusqlite::params_from_iter(values))?;
+
+    tx.commit()?;
+    Ok(synced)
+}
+
+fn disable_orphan_config_schedules_sync(
+    connection: &mut Connection,
+    active_agents: &HashSet<String>,
+) -> Result<usize, DbError> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut sql = String::from("UPDATE schedules SET enabled = 0 WHERE enabled = 1 AND id LIKE ?1");
+    let mut values = Vec::with_capacity(1 + active_agents.len());
+    values.push(SqlValue::Text("cfg:%".to_string()));
+
+    if !active_agents.is_empty() {
+        let mut sorted: Vec<&str> = active_agents.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        let placeholders = (0..sorted.len())
+            .map(|index| format!("?{}", index + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        sql.push_str(&format!(" AND agent_id NOT IN ({placeholders})"));
+        for agent_id in sorted {
+            values.push(SqlValue::Text(agent_id.to_string()));
+        }
+    }
+
+    let disabled = tx.execute(&sql, rusqlite::params_from_iter(values))?;
+    tx.commit()?;
+    Ok(disabled)
 }
 
 fn cancel_schedule_sync(
@@ -4249,6 +4427,208 @@ mod tests {
             .expect("list agent-b");
         assert_eq!(agent_b.len(), 1);
         assert_eq!(agent_b[0].id, other);
+    }
+
+    fn config_schedule(
+        id: &str,
+        cron: &str,
+        next_run_at: i64,
+        enabled: bool,
+    ) -> ConfigScheduleSync {
+        ConfigScheduleSync {
+            id: id.to_string(),
+            entity_id: Some("entity-1".to_string()),
+            cron_expr: cron.to_string(),
+            next_run_at,
+            event_type: "timer".to_string(),
+            payload_json: r#"{"reason":"test"}"#.to_string(),
+            enabled,
+        }
+    }
+
+    fn schedule_by_id<'a>(schedules: &'a [ScheduleRecord], id: &str) -> &'a ScheduleRecord {
+        schedules
+            .iter()
+            .find(|schedule| schedule.id == id)
+            .expect("schedule exists")
+    }
+
+    #[tokio::test]
+    async fn sync_config_schedules_inserts_idempotently_and_preserves_next_run_at() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, _path) = open_db(&dir).await;
+        let now = 1_000_000;
+
+        let pulse = config_schedule("cfg:agent-a:pulse", "*/5 * * * *", now + 5_000, true);
+        let digest = config_schedule("cfg:agent-a:digest", "0 * * * * *", now + 60_000, true);
+        assert_eq!(
+            handle
+                .sync_config_schedules(
+                    "agent-a".to_string(),
+                    vec![pulse.clone(), digest.clone()],
+                    now,
+                )
+                .await
+                .expect("first sync"),
+            2
+        );
+
+        let schedules = handle
+            .list_schedules(Some("agent-a".to_string()), false)
+            .await
+            .expect("list schedules");
+        assert_eq!(schedules.len(), 2);
+        assert_eq!(
+            schedule_by_id(&schedules, &pulse.id).next_run_at,
+            now + 5_000
+        );
+        assert_eq!(
+            schedule_by_id(&schedules, &digest.id).next_run_at,
+            now + 60_000
+        );
+        assert!(schedules
+            .iter()
+            .all(|schedule| schedule.wakeup_depth == 0 && schedule.created_by_run.is_none()));
+
+        let pulse_later = config_schedule("cfg:agent-a:pulse", "*/5 * * * *", now + 900_000, true);
+        let digest_later =
+            config_schedule("cfg:agent-a:digest", "0 * * * * *", now + 900_000, true);
+        handle
+            .sync_config_schedules("agent-a".to_string(), vec![pulse_later, digest_later], now)
+            .await
+            .expect("idempotent sync");
+
+        let schedules = handle
+            .list_schedules(Some("agent-a".to_string()), false)
+            .await
+            .expect("re-list schedules");
+        assert_eq!(
+            schedule_by_id(&schedules, &pulse.id).next_run_at,
+            now + 5_000
+        );
+        assert_eq!(
+            schedule_by_id(&schedules, &digest.id).next_run_at,
+            now + 60_000
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_config_schedules_updates_changed_cron_and_reenables() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, _path) = open_db(&dir).await;
+        let now = 1_000_000;
+
+        let pulse = config_schedule("cfg:agent-a:pulse", "*/5 * * * *", now + 5_000, true);
+        handle
+            .sync_config_schedules("agent-a".to_string(), vec![pulse], now)
+            .await
+            .expect("initial sync");
+
+        let changed = config_schedule("cfg:agent-a:pulse", "0 * * * * *", now + 60_000, true);
+        handle
+            .sync_config_schedules("agent-a".to_string(), vec![changed.clone()], now)
+            .await
+            .expect("cron change sync");
+        let schedules = handle
+            .list_schedules(Some("agent-a".to_string()), false)
+            .await
+            .expect("list after cron change");
+        let stored = schedule_by_id(&schedules, &changed.id);
+        assert_eq!(stored.cron_expr.as_deref(), Some("0 * * * * *"));
+        assert_eq!(stored.next_run_at, now + 60_000);
+
+        let disabled = config_schedule("cfg:agent-a:pulse", "0 * * * * *", now + 120_000, false);
+        handle
+            .sync_config_schedules("agent-a".to_string(), vec![disabled], now)
+            .await
+            .expect("disable sync");
+        let schedules = handle
+            .list_schedules(Some("agent-a".to_string()), false)
+            .await
+            .expect("list after disable");
+        let stored = schedule_by_id(&schedules, "cfg:agent-a:pulse");
+        assert!(!stored.enabled);
+        assert_eq!(stored.next_run_at, now + 120_000);
+
+        let enabled = config_schedule("cfg:agent-a:pulse", "0 * * * * *", now + 180_000, true);
+        handle
+            .sync_config_schedules("agent-a".to_string(), vec![enabled], now)
+            .await
+            .expect("re-enable sync");
+        let schedules = handle
+            .list_schedules(Some("agent-a".to_string()), false)
+            .await
+            .expect("list after re-enable");
+        let stored = schedule_by_id(&schedules, "cfg:agent-a:pulse");
+        assert!(stored.enabled);
+        assert_eq!(stored.next_run_at, now + 180_000);
+    }
+
+    #[tokio::test]
+    async fn sync_config_schedules_disables_removed_without_touching_agent_schedules() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, _path) = open_db(&dir).await;
+        let now = 1_000_000;
+
+        let agent_schedule = handle
+            .add_schedule(new_schedule("agent-a", None, now + 7_000))
+            .await
+            .expect("agent schedule");
+        handle
+            .add_schedule(new_schedule("agent-b", None, now + 8_000))
+            .await
+            .expect("other agent schedule");
+
+        let pulse_a = config_schedule("cfg:agent-a:pulse", "* * * * *", now + 5_000, true);
+        let pulse_b = config_schedule("cfg:agent-b:pulse", "* * * * *", now + 6_000, true);
+        handle
+            .sync_config_schedules("agent-a".to_string(), vec![pulse_a.clone()], now)
+            .await
+            .expect("sync agent-a");
+        handle
+            .sync_config_schedules("agent-b".to_string(), vec![pulse_b.clone()], now)
+            .await
+            .expect("sync agent-b");
+
+        assert_eq!(
+            handle
+                .sync_config_schedules("agent-a".to_string(), Vec::new(), now)
+                .await
+                .expect("remove agent-a config"),
+            0
+        );
+
+        let agent_a = handle
+            .list_schedules(Some("agent-a".to_string()), false)
+            .await
+            .expect("list agent-a");
+        assert!(!schedule_by_id(&agent_a, &pulse_a.id).enabled);
+        assert!(schedule_by_id(&agent_a, &agent_schedule).enabled);
+
+        let agent_b = handle
+            .list_schedules(Some("agent-b".to_string()), false)
+            .await
+            .expect("list agent-b");
+        assert!(schedule_by_id(&agent_b, &pulse_b.id).enabled);
+
+        let active = HashSet::from(["agent-a".to_string()]);
+        assert_eq!(
+            handle
+                .disable_orphan_config_schedules(active)
+                .await
+                .expect("disable orphan agent-b"),
+            1
+        );
+        let agent_b_after = handle
+            .list_schedules(Some("agent-b".to_string()), false)
+            .await
+            .expect("list agent-b after orphan disable");
+        assert!(!schedule_by_id(&agent_b_after, &pulse_b.id).enabled);
+        let agent_a_after = handle
+            .list_schedules(Some("agent-a".to_string()), false)
+            .await
+            .expect("list agent-a after orphan disable");
+        assert!(schedule_by_id(&agent_a_after, &agent_schedule).enabled);
     }
 
     #[tokio::test]

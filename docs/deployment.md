@@ -6,8 +6,8 @@ or use `kairo daemon start --background` for a local workstation.
 
 ## Local daemon
 
-For a single-user workstation, install the conversational skill and run the
-daemon in the background:
+For a single-user workstation, install the binary plus skill and run the daemon
+in the background:
 
 ```bash
 kairo install
@@ -15,8 +15,8 @@ kairo daemon start --background
 kairo daemon status
 ```
 
-`kairo install` writes the skill to `~/.claude/skills/kairo/SKILL.md` and
-`~/.agents/skills/kairo/SKILL.md` and initializes `~/.kairo` idempotently. Use
+`kairo install` writes the skill to Claude Code, Codex, Antigravity, OpenCode, and
+`~/.agents/skills`, and initializes `~/.kairo` idempotently. Use
 `kairo daemon stop` for a graceful shutdown. Use systemd or launchd for an
 always-on production service.
 
@@ -75,8 +75,8 @@ The unit applies:
 
 - `User=kairo` / `Group=kairo`;
 - `StateDirectory=kairo`;
-- `NoNewPrivileges=true`;
-- `PrivateTmp=true`;
+- `NoNewPrivileges=yes`;
+- `PrivateTmp=yes`;
 - `ProtectSystem=strict` and `ProtectHome=true`;
 - `ReadWritePaths=/var/lib/kairo`;
 - `UMask=0077`.
@@ -96,8 +96,8 @@ one-object-per-line logs. Restart the service after changing configuration.
 ### 6. Session-First operation
 
 `pull` and `wake` agents need no extra service. The daemon serves `kairo next`,
-`kairo wait`, and the memory/schedule calls over the Unix socket, and the live
-session runs the same `kairo` binary:
+`kairo wait`, watchers, threads, and the memory/schedule calls over the Unix
+socket, and the live session runs the same `kairo` binary:
 
 ```bash
 export KAIRO_HOME=/var/lib/kairo
@@ -105,12 +105,15 @@ kairo attach example
 kairo next --agent example
 ```
 
-`kairo attach` ties the agent to the host session PID and returns the role plus
-the resume package. When that process exits, the daemon removes the attachment;
-an agent with `require_attach = true` becomes `offline`, stops receiving wakes,
-and its cron pulses advance without enqueueing stale events. External events
-remain queued until the next attach. `kairo agent create`, `kairo agent delete`,
-and schedule syncs hot-reload the daemon without a restart.
+`kairo attach` ties the agent to the host session PID, detects OpenCode or tmux
+for push wake, and returns the Partner Context Brief plus role, threads,
+memories, watchers, schedules, and pending events. The daemon renews the 1800
+second session lease automatically while that PID lives. When the process exits,
+the daemon removes the attachment; an agent with `require_attach = true` becomes
+`offline`, stops receiving wakes, and its schedules and watchers advance without
+enqueueing stale events. External events remain queued until the next attach.
+`kairo agent create`, `kairo agent delete`, `kairo watch add`, `kairo watch
+remove`, and `kairo agent role` hot-reload the daemon without a restart.
 
 - Session tokens live in `/var/lib/kairo/sessions` (directory `0700`, files
   `0600`). The directory is already covered by `StateDirectory=kairo` and
@@ -119,20 +122,29 @@ and schedule syncs hot-reload the daemon without a restart.
   service user. A session under another account cannot connect without
   deliberately widening permissions.
 
-For `delivery = "wake"`, `wake_cmd` runs inside the daemon's systemd isolation
-(`ProtectHome=true`, `PrivateTmp=true`, service user). It must be able to reach
-the channel that hosts the session:
+For automatic push wake, `kairo attach` uses the built-in `kairo wake-driver`,
+which executes direct argv without a shell. If detection is not possible, the
+attachment reports `wake=pull` and the session uses `kairo wait`; a custom
+`--wake-cmd` overrides the channel for that attachment.
+
+A custom `session.wake_cmd`, hook shell target, `triage.prefilter_cmd`, or
+watcher command runs inside the daemon's systemd isolation
+(`ProtectHome=true`, `PrivateTmp=true`, service user). It must be able to reach the
+channel or service it needs:
 
 - **tmux:** the daemon and the session must share a tmux server. With
-  `PrivateTmp=true` the default socket under `/tmp` is private to the service;
+  `PrivateTmp=yes` the default socket under `/tmp` is private to the service;
   point both sides at a shared `TMUX_TMPDIR` outside `/tmp`.
 - **Maestri or another agent bridge:** the command must exist on the daemon
   `PATH` and authenticate as the service user. Extend `PATH` in the unit when
   the CLI lives outside `/usr/local/bin` and `/usr/bin`.
 
-`wake_cmd` is operator configuration executed with `/bin/sh -c`; treat it like a
-hook. Only `{{agent_id}}` is substituted, and event data arrives through the
-environment and stdin, never through shell interpolation.
+These operator commands run with a cleared environment and their own process
+group. Only `{{agent_id}}` is substituted for `wake_cmd`, and event data arrives
+through the environment and stdin, never through shell interpolation. Watcher
+stdout is capped at 16 KiB. Because watcher commands run with a cleared
+environment, they should use their own configuration or credential files rather
+than relying on secrets in the daemon environment.
 
 Kairo does not sandbox the harness. The live session keeps the filesystem and
 network access of its own OS user. Use a dedicated account for the daemon and a
@@ -150,8 +162,8 @@ cargo install --path crates/kairo-cli
 ```
 
 Run `kairo install` as the same user that will open harness sessions. It writes
-the `kairo` skill to `~/.claude/skills/kairo/SKILL.md` and
-`~/.agents/skills/kairo/SKILL.md` and initializes `~/.kairo`.
+the `kairo` skill to Claude Code, Codex, Antigravity, OpenCode, and
+`~/.agents/skills`, and initializes `~/.kairo`.
 
 ### 2. Prepare directories
 
@@ -227,6 +239,8 @@ Alternatively, stop the daemon and copy `kairo.db`, `kairo.db-wal`, and
 lose recent WAL transactions.
 
 `sessions/` holds ephemeral session tokens. It does not need to be backed up.
+The database also stores schedules, watchers, threads, and attachments, so a
+restore brings the partner's full working state back.
 
 ### Restore
 
@@ -243,12 +257,13 @@ Use `kairo upgrade` to install a newer release:
 ```bash
 kairo upgrade --check
 kairo upgrade
-kairo upgrade --version v0.1.0
+kairo upgrade --version v0.2.0
 ```
 
 `kairo upgrade` downloads the matching asset from the Kairo GitHub Releases,
-verifies its SHA-256 checksum against `checksums.txt`, and replaces the binary.
-On a systemd or launchd host, restart the service after upgrading:
+verifies its SHA-256 checksum against `checksums.txt`, replaces the binary, and
+refreshes the installed skills after a real upgrade. On a systemd or launchd
+host, restart the service after upgrading:
 
 ```bash
 sudo systemctl restart kairo
@@ -277,3 +292,5 @@ Back up the database before upgrading.
 - `kairo cost report --days 1` shows daily usage.
 - `kairo agent list` shows `online`, `offline`, `active`, and `paused` agents
   with pending work and the last run.
+- `kairo watch list` shows ambient watchers and their next check.
+- `kairo thread list --agent <id>` shows the partner's open working state.

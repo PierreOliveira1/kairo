@@ -2,15 +2,14 @@
 id = "growth-ops"
 mode = "active"
 workspace = "workspaces/growth-ops"
+timezone = "local"
 skills = ["skills/core-always-on.md", "skills/growth-ops.md"]
 
 [session]
 delivery = "pull"
-# Or switch to push wake (0 tokens while idle):
-# delivery = "wake"
-# wake_cmd = "tmux send-keys -t growth-ops \"Run kairo next --agent {{agent_id}}\" Enter"
+# kairo attach auto-detects push wake for OpenCode and tmux.
+lease_secs = 1800
 wake_cooldown_secs = 10
-lease_secs = 300
 
 [budget]
 max_usd_per_day = 10.0
@@ -21,12 +20,26 @@ cooldown_secs = 30
 enabled = true
 model = "openai/gpt-4.1-mini"
 
-# Proactive pulse: the daemon syncs this entry at startup.
 [[schedules]]
-id = "daily-pipeline-check"
-cron = "0 13 * * 1-5"
+id = "pipeline-pulse"
+event_type = "partner_checkin"
+every = "2h..4h"
+active_hours = "09:00-19:00"
+reason = "Review stalled leads, campaign health, and overdue follow-ups"
+
+[[schedules]]
+id = "morning-focus"
 event_type = "proactive_check"
-reason = "Review stalled leads and open campaigns"
+window = "09:00-11:30"
+days = "mon-fri"
+reason = "Plan the day and unblock priority growth threads"
+
+[[watchers]]
+id = "lead-flow-health"
+cmd = "crm pipeline health --json"
+every = "5m"
+mode = "on_change"
+reason = "Detect stalled lead flow or campaign errors"
 
 [hooks]
 on_escalation = "https://ops.example.com/kairo/escalation"

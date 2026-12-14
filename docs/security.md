@@ -9,24 +9,25 @@ and, just as importantly, what it does not.
 Assets:
 
 - the SQLite database (`kairo.db`) with events, leases, runs, memories,
-  schedules, agent overrides, and session attachments;
+  schedules, watchers, threads, agent overrides, and session attachments;
 - session tokens in `<home>/sessions/`;
 - the integrity of the event queue and the correctness of budgets and
   circuit breakers;
-- the operator shell commands configured in `agent.toml`.
+- the operator shell commands configured in `agent.toml`, including watcher
+  commands.
 
 Adversaries and untrusted inputs:
 
 - a malicious or compromised event payload;
 - prompt injection in an event or in memories;
 - a model that returns an unexpected triage decision or summary;
-- an agent that tries to cancel operator-configured schedules;
+- an agent that tries to cancel operator-configured schedules or watchers;
 - a caller attempting to reach the daemon IPC without a valid run token.
 
 Trusted:
 
 - `config.toml` and `agent.toml`, including `session.wake_cmd`, hook shell
-  targets, and `triage.prefilter_cmd` written by the operator;
+  targets, `triage.prefilter_cmd`, and watcher commands written by the operator;
 - `ROLE.md` files and the installed conversational skill;
 - the Kairo binary and the OS.
 
@@ -53,13 +54,21 @@ budgets, and memories; it does not take over the harness.
 - **Workspace containment.** A workspace cannot contain `..`, be the Kairo home
   or an ancestor of it, or overlap `<home>/sessions` or `<home>/agents`.
 - **Operator shell safety.** The only `/bin/sh -c` exceptions are
-  `session.wake_cmd`, hook shell targets, and `triage.prefilter_cmd`. They run
-  with a cleared environment and their own process group, and untrusted event
-  data is never interpolated into the command.
+  `session.wake_cmd`, hook shell targets, `triage.prefilter_cmd`, and watcher
+  commands. They run with a cleared environment and their own process group,
+  watcher stdout is capped at 16 KiB, and untrusted event data is never
+  interpolated into the command.
+- **Wake driver.** The built-in `kairo wake-driver` runs direct argv without a
+  shell and with a cleared environment.
+- **Watcher operator boundary.** `watch add` and `watch remove` are blocked while
+  `KAIRO_RUN_TOKEN` is present; `watch list` is read-only.
 - **Schedule integrity.** Agent IPC cannot cancel a `cfg:*` schedule.
+- **Threads.** Persistent threads are operator/agent working state stored in
+  SQLite; they are context, not executable configuration.
 - **Live presence.** Attachments are keyed to the agent and host PID; for an
   agent with `require_attach = true`, a dead session is removed and stops
-  receiving wakes and cron pulses.
+  receiving wakes, pulses, and watcher triggers. The daemon renews the session
+  lease automatically while the attached PID is alive.
 - **Runaway protection.** Daily budgets, wakeup-chain limits, entity cooldowns,
   and retry limits stop loops that would otherwise consume unbounded tokens.
 - **Memory isolation.** Hygiene preserves entity scope and never merges entity
@@ -128,10 +137,12 @@ the process is gone. This is presence tracking, not authentication: it says
 "this session is here", not "this session may do anything". The attachment is
 reachable only through the `0600` daemon socket.
 
-`ROLE.md` is identity and path text, not a hard rule engine. It is injected as
-`# Role` in the prompt and returned by `kairo attach`. Treat it as trusted
-operator configuration, keep it free of secrets, and remember that a role can
-still steer the model through prompt context.
+The attachment returns the Partner Context Brief plus the resume package: role,
+open threads, recent runs and memories, enabled watchers, active schedules, and
+pending events. `ROLE.md` is identity and path text, not a hard rule engine. It
+is injected as `# Role` in the prompt. Treat it as trusted operator
+configuration, keep it free of secrets, and remember that a role can still steer
+the model through prompt context.
 
 ## Workspace containment
 
@@ -147,17 +158,19 @@ reach anything its own user can reach.
 
 ## Operator shell commands
 
-`session.wake_cmd`, hook shell targets, and `triage.prefilter_cmd` are the only
-places where Kairo invokes `/bin/sh -c`. They are operator configuration in
-`agent.toml`, never agent output.
+`session.wake_cmd`, hook shell targets, `triage.prefilter_cmd`, and watcher
+commands are the only places where Kairo invokes `/bin/sh -c`. They are operator
+configuration in `agent.toml`, never agent output.
 
-- All three shell paths run with `env_clear()` and in their own process group
-  created with `setsid`; on timeout or completion the group is killed with
-  `killpg`.
+- All shell paths run with `env_clear()` and in their own process group created
+  with `setsid`; on timeout or completion the group is killed with `killpg`.
 - Hooks receive a JSON envelope on stdin and have a 15-second timeout; HTTP
   hooks send a JSON POST.
 - The prefilter receives the event JSON on stdin, has a 10-second timeout, and
   uses exit code `10` as ignore.
+- Watchers receive no event payload, run every configured interval, have a
+  15-second timeout, and their stdout is capped at 16 KiB before hashing or
+  emitting an event.
 - `wake_cmd` receives only `{{agent_id}}` as a substituted value. Event
   metadata arrives through `KAIRO_AGENT_ID`, `KAIRO_EVENT_ID`,
   `KAIRO_EVENT_TYPE`, `KAIRO_ENTITY_ID`, `KAIRO_PENDING_COUNT`, `KAIRO_HOME`,
@@ -165,17 +178,25 @@ places where Kairo invokes `/bin/sh -c`. They are operator configuration in
   interpolated into the command.
 - Wake commands are dispatched asynchronously, at most one in flight per agent,
   and are killed after 15 seconds. They must return quickly.
+- The built-in `kairo wake-driver` uses direct argv, not a shell, and runs with a
+  cleared environment.
 
-## Schedules and circuit breakers
+## Schedules, watchers, and circuit breakers
 
-Declarative `[[schedules]]` entries are operator configuration. The daemon
-creates them with deterministic `cfg:*` IDs and rejects `kairo schedule cancel`
-for those IDs with `forbidden`. An agent can still choose how to act on the
-resulting event, but it cannot silence the pulse itself.
+Declarative `[[schedules]]` and `[[watchers]]` entries are operator
+configuration. The daemon creates schedules with deterministic `cfg:*` IDs and
+rejects `kairo schedule cancel` for those IDs with `forbidden`. An agent can
+still choose how to act on the resulting event, but it cannot silence the pulse
+or remove the watcher itself. `watch add` and `watch remove` require the operator
+and are blocked while `KAIRO_RUN_TOKEN` is present.
+
+Schedule rhythm supports `cron`, `every`, and `window` in the agent timezone
+(`local`, `UTC`, or a fixed offset). Watchers support `on_change` and `non_empty`
+modes and run only during their optional `active_hours`.
 
 When `session.require_attach = true` and no session is attached, the daemon
-suppresses wakes and advances cron pulses without enqueueing events. External
-`kairo emit` events stay queued until the next `kairo attach`.
+suppresses wakes and advances schedules and watchers without enqueueing events.
+External `kairo emit` events stay queued until the next `kairo attach`.
 
 Runaway loops are bounded by:
 
@@ -217,9 +238,12 @@ global memory.
   GitHub account or release can replace both the asset and `checksums.txt`.
 - The admin gate is defense in depth, not an absolute boundary: a same-UID
   process can unset `KAIRO_RUN_TOKEN` or invoke the binary directly.
-- Operator shell commands (`wake_cmd`, hooks, prefilter) are trusted code. A
-  malicious `agent.toml` is equivalent to arbitrary code execution as the
-  daemon user.
-- Budgets and cooldowns use the local clock and process wall time.
+- Operator shell commands (`wake_cmd`, hooks, prefilter, watchers) are trusted
+  code. A malicious `agent.toml` or `kairo watch add` is equivalent to arbitrary
+  code execution as the daemon user.
+- Schedule and watcher times use the agent timezone (`local`, `UTC`, or a fixed
+  offset); budgets and cooldowns use the process wall clock.
+- Threads, watchers, schedules, and attachments are durable SQLite state. Back
+  up the database to preserve them.
 - Windows is not supported; the IPC transport and process-group handling are
   Unix-specific.

@@ -8,47 +8,67 @@ talks to it over a Unix domain socket.
 
 | Crate | Responsibility |
 | --- | --- |
-| `kairo-core` | Domain types, TOML configuration and validation, cron/time helpers, IDs, errors |
-| `kairo-db` | SQLite schema and migrations, single-writer actor, event queue, entity locks, leases, memories/FTS5, schedules, cost report |
+| `kairo-core` | Domain types, TOML configuration and validation, time/rhythm, schedules, watchers, threads, IDs, errors |
+| `kairo-db` | SQLite schema and migrations, single-writer actor, event queue, entity locks, leases, memories/FTS5, schedules, watchers, threads, cost report |
 | `kairo-ipc` | NDJSON protocol types, Unix domain socket client/server, token-authenticated requests |
-| `kairo-cli` | `kairo` binary, daemon loop, session handling, triage, memory hygiene, hooks, CLI output |
+| `kairo-cli` | `kairo` binary, daemon loop, session handling, watcher loop, wake driver, triage, memory hygiene, hooks, CLI output |
 
-Kairo is a kernel, not a harness. It does not run the agent's coding session or
-proxy tool calls; it only calls an optional model for triage and memory hygiene.
-The live harness owns its tools, credentials, and model access; Kairo owns the
-durable queue, leases, schedules, budgets, and memories.
+Kairo is a kernel and partner runtime, not a harness. It does not run the agent's
+coding session or proxy tool calls; it only calls an optional model for triage
+and memory hygiene. The live harness owns its tools, credentials, and model
+access; Kairo owns the durable queue, leases, rhythm, watchers, threads, budgets,
+and memories.
 
 ## Runtime model
 
 An agent is driven by a live session: Claude Code, OpenCode, Codex, Antigravity,
 Maestri, tmux, or any other process that can call the `kairo` CLI. The daemon
-never runs the agent's harness or starts a coding session.
+never runs the agent's harness or starts a coding session. `ROLE.md` defines the
+partner's mission and judgment, so the same runtime supports engineering,
+operations, growth, research, support, or any other role.
 
 `agent.toml` selects how a ready event reaches the session:
 
 | `session.delivery` | Behavior |
 | --- | --- |
 | `pull` (default) | The session asks for work with `kairo next` or `kairo wait`. |
-| `wake` | Same as `pull`, plus the daemon runs the operator's `wake_cmd` when a triaged event is ready for an idle session. |
+| `wake` | Same as `pull`, plus a wake channel when a triaged event is ready for an idle session. |
 
-An agent may have `agents/<id>/ROLE.md`. The daemon injects it as `# Role` in the
-run prompt and `kairo attach` returns it whole. The role is identity and path
-context, not a hard rule engine.
+`kairo attach` detects OpenCode and tmux and configures push wake through the
+built-in `kairo wake-driver`. If detection fails, the attachment reports
+`wake=pull` and the session waits with `kairo wait`. A custom `--wake-cmd` always
+wins for that attachment.
+
+### Partner Context Brief
+
+`kairo next`, `kairo wait`, and `kairo attach` return the Partner Context Brief:
+
+- `# Now`: current local time with the agent timezone and offset;
+- `# Role`: `ROLE.md` content, escaped and injected as context;
+- `# Open Threads`: open, waiting, and blocked persistent threads;
+- `# Recent Memories`: recent durable memories for the agent and entity;
+- `# Active Watchers & Rhythm`: enabled watchers and upcoming rhythmic pulses;
+- `# Skill Catalog`: configured skill files and descriptions;
+- `# Event`: the claimed event, with payload inside the escaped untrusted block.
+
+The brief is assembled by the daemon, so every wake starts with the same working
+state even if the harness session restarted.
 
 ### Session lifecycle
 
 1. `kairo next --agent <id>` sends a non-blocking claim to the daemon.
-   `kairo wait` is the blocking variant: it returns as soon as an event or timer
-   is ready, and claims it exactly like `next`.
+   `kairo wait` is the blocking variant: it returns as soon as an event, timer, or
+   watcher trigger is ready, and claims it exactly like `next`.
 2. Inside `BEGIN IMMEDIATE`, the daemon claims one ready event, creates the
    entity lock with `session.lease_secs`, opens an `execute` run, and returns
-   the run id, agent, lease, and prompt.
+   the Partner Context Brief.
 3. The CLI writes `<home>/sessions/<agent_id>.token` atomically with mode
-   `0600` in a `0700` directory. Later memory, schedule, heartbeat, and finish
-   calls resolve that token through `--agent`.
-4. Every session IPC renews the lease. `kairo run heartbeat` renews it
-   explicitly. If renewal fails, the daemon revokes the token and rejects
-   further calls with `lease_expired`.
+   `0600` in a `0700` directory. Later memory, schedule, thread, and finish calls
+   resolve that token through `--agent`.
+4. Every session IPC renews the lease. The daemon also keeps the lease alive
+   automatically while the attached session PID is alive. `kairo run heartbeat`
+   remains available for explicit renewal. If renewal fails, the daemon revokes
+   the token and rejects further calls with `lease_expired`.
 5. `kairo run finish` completes the run in SQLite immediately, releases the
    entity lock, removes the token file, fires the completion hooks, and reports
    `more_events`. A positive count means another event is ready, so the session
@@ -60,22 +80,23 @@ A session can have only one active run. A second claim returns
 `active_run_exists` and does not extend the previous lease; the session must
 finish the previous run first.
 
-### Presence and attachments
+### Presence and resume
 
 `kairo attach <id>` registers the agent in `session_attachments` with the host
 session PID. The PID is detected by walking up from the CLI process past
-`sh -c`/`bash -c` subshells, or supplied with `--pid`. `kairo detach` removes
-the row.
+`sh -c`/`bash -c` subshells, or supplied with `--pid`. `kairo detach` removes the
+row.
 
 The daemon probes the PID with a signal-0 liveness check. When it is gone
 (`ESRCH`), the attachment is removed. An agent with `require_attach = true`
-becomes `offline`: wakes are suppressed, and `fire_due_schedules` advances each
-`next_run_at` without enqueueing pulses. External `kairo emit` events stay
-queued until the next attach. An always-on agent (`require_attach = false`)
-remains `active` and is not gated on an attachment.
+becomes `offline`: wakes are suppressed, and schedules and watchers advance
+without enqueueing events. External `kairo emit` events stay queued until the
+next attach. An always-on agent (`require_attach = false`) remains `active` and
+is not gated on an attachment.
 
-An attachment returns the resume package: `ROLE.md`, the last five runs, the ten
-most recent memories, active schedules, and pending events.
+Attach returns the full resume package: `ROLE.md`, open threads, the last five
+runs, the ten most recent memories, enabled watchers, active schedules, and
+pending events.
 
 `session.require_attach` controls the offline state. Hand-written agents default
 to `false` (always-on). `kairo agent create` writes `true`; `--always-on`
@@ -86,30 +107,30 @@ is an always-on agent without a live attachment.
 
 ### Hot reload
 
-`kairo agent create` and `kairo agent delete` send `ReloadAgents`. The daemon
-reloads `agents/*/agent.toml` into the shared agent map and resyncs
-`[[schedules]]` without restarting. Deleting an agent removes its attachment and
-disables its orphan `cfg:*` schedules.
+`kairo agent create`, `kairo agent delete`, `kairo agent role`, `kairo watch add`,
+and `kairo watch remove` send `ReloadAgents`. The daemon reloads
+`agents/*/agent.toml` into the shared agent map and resyncs `[[schedules]]` and
+`[[watchers]]` without restarting. Deleting an agent removes its attachment and
+disables its orphan `cfg:*` schedules and config watchers.
 
-### Push wake
+### Push wake and the wake driver
 
 With `delivery = "wake"`, the daemon notifies the session instead of waiting to
-be polled. It runs `session.wake_cmd` only when all of these hold:
+be polled. It wakes only when all of these hold:
 
 - an event is ready (`triaged = 1`) and not locked;
-- the agent is not paused;
+- the agent is not paused or offline;
 - no session run is active for the agent;
 - `wake_cooldown_secs` has elapsed since the previous wake.
 
-The wake command does not claim the event; the woken session claims it with
-`kairo next`. The daemon dispatches the command asynchronously: a slow command
-never blocks the daemon loop or other agents, and each agent has at most one
-wake in flight. The command must return quickly and is killed after 15 seconds;
-a command that waits for the agent's turn or stays attached to the session is
-not suitable.
+The wake does not claim the event; the woken session claims it with
+`kairo next`. The daemon dispatches the wake asynchronously: a slow command never
+blocks the daemon loop or other agents, and each agent has at most one wake in
+flight. The command is killed after 15 seconds.
 
-The command is executed with `/bin/sh -c` because it is operator configuration,
-with these constraints:
+`kairo wake-driver` is a built-in helper that delivers a direct argv wake to
+OpenCode or tmux without a shell. A custom `session.wake_cmd` is operator
+configuration and runs through `/bin/sh -c` with these constraints:
 
 - only `{{agent_id}}` is substituted, and the value must match
   `^[A-Za-z0-9_-]{1,64}$`;
@@ -120,6 +141,22 @@ with these constraints:
   shell command;
 - the child runs with a cleared environment, its own process group, and a
   15-second cap; the group is killed when the command finishes or times out.
+
+### Watchers
+
+Watchers are ambient operator commands stored in `watchers`. Each row has an
+interval, a mode, an event type, optional entity, reason, active hours, and an
+initial-emit flag. The daemon loop runs due watchers asynchronously, captures at
+most 16 KiB of stdout, and compares the result:
+
+- `on_change` emits only when the output hash differs from the last stored hash;
+- `non_empty` emits only when the output contains non-whitespace.
+
+Watcher output is never interpolated into a shell command. It becomes the event
+payload, which is wrapped in the untrusted event boundary before reaching the
+model. Watchers run through a controlled operator shell with `env_clear()`, a
+15-second timeout, and their own process group. `watch add` and `watch remove`
+are operator commands; `watch list` is read-only.
 
 ### Triage gating
 
@@ -144,7 +181,7 @@ be claimed without a model pass.
 ## Event flow
 
 ```
-kairo emit / due schedules
+kairo emit / schedule due / watcher trigger
    |
    v
 events(status=pending, triaged=0)
@@ -157,8 +194,8 @@ prefilter_cmd + optional [llm] model + circuit breakers
    |- execute_fast -> done with the model response
    `- escalate     -> triaged=1, ready
    |
-   |- delivery = "pull" -> kairo next/wait -> live session -> run finish
-   `- delivery = "wake" -> wake_cmd -> live session -> kairo next -> run finish
+   |- pull -> kairo next/wait -> live session -> run finish
+   `- wake -> wake driver / wake_cmd -> live session -> kairo next -> run finish
    |
    v
 completion hooks
@@ -175,7 +212,7 @@ The database is opened with `journal_mode=WAL`, `synchronous=NORMAL`,
 dedicated thread owns the write connection and receives commands over a bounded
 `mpsc` channel. Every mutation is serialized through that actor.
 
-The initial schema (v1) has seven regular tables plus one FTS5 index:
+Schema v3 has nine regular tables plus one FTS5 index:
 
 | Table | Purpose |
 | --- | --- |
@@ -183,13 +220,15 @@ The initial schema (v1) has seven regular tables plus one FTS5 index:
 | `entity_locks` | One lease per lock key: holder run and `leased_until` |
 | `runs` | Executions for triage, execute, and hygiene: status, stage, tokens, cost, summary, error, timestamps |
 | `memories` | Durable memories: agent/entity scope, kind, confidence, TTL, archive flag |
-| `schedules` | One-shot and cron schedules: `sch_*` from the agent, `cfg:*` from `agent.toml` |
+| `schedules` | One-shot, cron, every, and window schedules: `sch_*` from the agent, `cfg:*` from `agent.toml`; stores `spec_json` and compatibility `cron_expr` |
 | `agent_overrides` | Persisted mode overrides per agent |
 | `session_attachments` | Live presence: agent id, host session PID, wake command, attach and last-seen timestamps |
+| `threads` | Persistent working state: title, status, priority, entity, next step, notes |
+| `watchers` | Ambient commands: interval, mode, event type, active hours, last hash/excerpt, next check |
 | `memories_fts` (virtual) | FTS5 index over memory content/entity/kind, kept in sync by triggers |
 
 `memories_fts` is an external-content FTS5 table; insert, update, and delete
-triggers keep it aligned with `memories`. The schema already includes
+triggers keep it aligned with `memories`. The schema includes
 `events.triaged` and `idx_events_ready (agent_id, status, triaged, available_at,
 priority DESC)`, so claims select ready events without scanning the queue.
 
@@ -199,13 +238,13 @@ priority DESC)`, so claims select ready events without scanning the queue.
   events.
 - A claim runs in `BEGIN IMMEDIATE` and inserts the lock with `leased_until =
   now + lease`.
-- Session claims use `session.lease_secs` (default `300`, range
+- Session claims use `session.lease_secs` (default `1800`, range
   `10..=86400`).
 - A heartbeat task renews the daemon's leases every `daemon.heartbeat_secs`.
   Validation requires `heartbeat_secs * 2 <= daemon.lease_secs`.
-- Session leases are renewed by any session IPC (`mem`, `schedule`,
-  `run heartbeat`, `run finish`). A failed renewal revokes the token and the
-  daemon returns `lease_expired`.
+- Session leases are renewed by any session IPC (`mem`, `schedule`, `thread`,
+  `run heartbeat`, `run finish`) and automatically while the attached PID lives.
+  A failed renewal revokes the token and the daemon returns `lease_expired`.
 - `complete_run` and `defer_event` delete the lock only when `holder_run_id`
   matches. Otherwise they return `LeaseLost` and do not touch the run or event.
 - On the next claim, expired locks are recovered: the old `running` run becomes
@@ -220,6 +259,8 @@ priority DESC)`, so claims select ready events without scanning the queue.
 - Runs: `running`, `done`, `waiting`, `escalated`, `failed`.
 - Run stages: `triage`, `execute`, `hygiene`.
 - Agent status: `online`, `offline`, `active`, `paused`.
+- Threads: `open`, `waiting`, `blocked`, `done`.
+- Watchers: `on_change`, `non_empty`.
 
 ## IPC protocol
 
@@ -232,7 +273,8 @@ priority DESC)`, so claims select ready events without scanning the queue.
 - Hook timeout: 15 s.
 
 Requests: `Ping`, `ClaimWork`, `RunHeartbeat`, `RunFinish`, `MemQuery`,
-`MemPut`, `ScheduleAdd`, `ScheduleCancel`, `ScheduleList`, `AttachSession`,
+`MemPut`, `ScheduleAdd`, `ScheduleCancel`, `ScheduleList`, `ThreadAdd`,
+`ThreadUpdate`, `ThreadClose`, `ThreadList`, `WatchList`, `AttachSession`,
 `DetachSession`, `ReloadAgents`, and `Shutdown`. Responses are tagged by
 `status` (`ok` or `err`).
 
@@ -245,30 +287,55 @@ The socket rejects a second live daemon on the same path; a stale socket is
 removed only when connecting reports a refused connection or the file
 disappeared. On drop, only the socket inode owned by that server is removed.
 
-## Scheduler
+## Scheduler and rhythm
 
-`fire_due_schedules` runs in an immediate transaction. For each due schedule it
-inserts an event with dedup key `sch:<schedule_id>:<next_run_at>`, then advances
-the cron expression or disables a one-shot. Cron expressions are evaluated in
-UTC and accept 5, 6, or 7 fields. For 5-field expressions, restricted
-day-of-month and day-of-week fields use Unix OR semantics.
+`fire_due_schedules` runs in an immediate transaction. Each schedule stores a
+structured `ScheduleSpec`:
+
+- `cron { expr, timezone }`;
+- `every { min_secs, max_secs, active_hours, timezone }`, where the daemon picks
+  a random interval inside the range;
+- `window { start, end, days, timezone }`, a local time window that repeats on
+  the selected days.
+
+For each due schedule the daemon inserts an event with a deterministic dedup key,
+then advances the spec or disables a one-shot. Cron expressions accept 5, 6, or 7
+fields. Five-field expressions keep Unix OR semantics for restricted
+day-of-month/day-of-week fields. All rhythm is evaluated in the agent timezone:
+`local` by default, `UTC`, or a fixed offset.
 
 ### Config schedules
 
-At daemon startup, before `fire_due_schedules`, the daemon syncs every
-`[[schedules]]` entry declared in `agent.toml`. Rows use the deterministic ID
+At daemon startup, and after a hot reload, the daemon syncs every `[[schedules]]`
+entry declared in `agent.toml`. Rows use the deterministic ID
 `cfg:<agent_id>:<schedule_id>`, `wakeup_depth = 0` (so they do not consume the
 agent's wakeup chain), and no creating run.
 
-- An enabled row with the same `cron_expr` keeps its `next_run_at`.
-- New rows and rows whose cron changed or were re-enabled receive a new
+- An enabled row with the same spec keeps its `next_run_at`.
+- New rows and rows whose spec changed or were re-enabled receive a new
   `next_run_at`.
 - A `cfg:<agent_id>:*` row that no longer has a matching entry is set to
   `enabled = 0`; config schedules for a removed agent are disabled as well.
   Rows with `sch_*` IDs are never touched.
 
 `schedule_cancel` rejects IDs starting with `cfg:` with `forbidden`; an agent
-cannot silence the operator's proactive pulse through IPC.
+cannot silence the operator's pulse through IPC.
+
+### Watcher loop
+
+The daemon checks due watchers on the same poll cadence. A watcher row advances
+its `next_check_at`, runs `cmd` with the operator shell restrictions, and stores
+`last_hash`, `last_excerpt`, and `last_checked_at`. A trigger creates an event
+with the configured `event_type` and payload, which enters normal triage. While
+an agent is offline, watcher checks advance without enqueueing events.
+
+## Threads
+
+Threads are persistent working state scoped to an agent and optionally an
+entity. They store title, status, priority, next step, notes, and timestamps.
+`kairo thread add|update|close|list` talks to the daemon over IPC using the
+session token. Open threads are part of every Partner Context Brief, so a
+partner resumes goals and blockers across wakes and sessions.
 
 ## Memory and hygiene
 

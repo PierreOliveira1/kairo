@@ -6,8 +6,6 @@ socket.
 
 ## Global options
 
-These options are accepted before or after a subcommand:
-
 | Option | Environment | Default | Meaning |
 | --- | --- | --- | --- |
 | `--home <PATH>` | `KAIRO_HOME` | `$KAIRO_HOME`, else `~/.kairo` | Kairo home |
@@ -16,8 +14,8 @@ These options are accepted before or after a subcommand:
 
 `--help` and `--version` are provided by `clap`.
 
-`--agent <AGENT_ID>` is not global: `next`, `wait`, `mem`, `schedule`, and
-`run` accept it to resolve `<home>/sessions/<AGENT_ID>.token`. If
+`--agent <AGENT_ID>` is not global: `next`, `wait`, `mem`, `schedule`, `run`,
+`thread`, and `attach` use it to resolve `<home>/sessions/<AGENT_ID>.token`. If
 `KAIRO_RUN_TOKEN` is set, it always wins, `--agent` is ignored, and `next`,
 `wait`, and admin commands are blocked.
 
@@ -29,8 +27,6 @@ the following commands fail with the admin-gate error and exit code 1:
 - `init`
 - `install`
 - `upgrade`
-- `attach`
-- `detach`
 - `daemon`
 - `emit`
 - `hygiene`
@@ -40,9 +36,14 @@ the following commands fail with the admin-gate error and exit code 1:
 - `agent delete`
 - `agent pause`
 - `agent resume`
+- `attach`
+- `detach`
+- `watch add`
+- `watch remove`
 
 `kairo next` and `kairo wait` are also rejected while the variable is set: a run
-cannot start a second session. Use the run you already own.
+cannot start a second session. Use the run you already own. `watch list`,
+`thread list`, and `runs tail` are read-only and stay available.
 
 ## Commands
 
@@ -57,19 +58,24 @@ Output: `initialized home=<path>`
 ### `kairo install`
 
 ```
-kairo install [--client claude|agents|all] [--dir <PATH>]
+kairo install [--client claude|codex|antigravity|opencode|agents|all]
+              [--dir <PATH>]
 ```
 
 Installs the conversational `kairo` skill and initializes the Kairo home
-idempotently. `--client` defaults to `all` and selects the target:
+idempotently. `--client` defaults to `all`:
 
 - `claude`: `~/.claude/skills/kairo/SKILL.md`
+- `codex`: `~/.codex/skills/kairo/SKILL.md`
+- `antigravity`: `~/.gemini/config/skills/kairo/SKILL.md`
+- `opencode`: `~/.config/opencode/skills/kairo/SKILL.md`
 - `agents`: `~/.agents/skills/kairo/SKILL.md`
-- `all` (default): both locations
+- `all`: every location above
 
-`--dir <PATH>` overrides `--client` and installs directly to
-`<PATH>/kairo/SKILL.md`. Running the command again is safe and keeps the home
-idempotent.
+`--dir <PATH>` changes the root used for the skill location. Running the
+command again is safe and keeps the home idempotent.
+
+Output: one `installed <path>` line per target.
 
 ### `kairo upgrade`
 
@@ -77,40 +83,33 @@ idempotent.
 kairo upgrade [--check] [--version <TAG>]
 ```
 
-Downloads the matching release asset from the Kairo GitHub Releases, verifies
-its SHA-256 checksum against `checksums.txt`, and replaces the current `kairo`
-binary.
-
-- `--check` reports whether an update is available without installing it.
-- `--version <TAG>` installs a specific release, for example `v0.1.0`.
-
-The command is blocked by the admin gate while `KAIRO_RUN_TOKEN` is present in
-the environment.
+`--check` reports whether a newer release exists. A real upgrade downloads the
+matching asset, verifies its SHA-256 checksum, replaces the binary, and refreshes
+installed skills. Blocked by the admin gate.
 
 ### `kairo daemon start [--once] [--background]`
 
 Starts the daemon loop. `--once` processes one drain of all currently eligible
-events and exits. `--background` spawns a detached daemon logging to
-`<home>/daemon.log` and waits up to 5 seconds for `Ping` readiness before
-returning.
+events and exits. `--background` detaches the daemon, writes logs to
+`<home>/daemon.log`, and returns once the socket answers.
 
 - Without `--once` or `--background`, prints `daemon started home=<path>`, runs
   until `SIGINT` or `SIGTERM`, then prints `daemon stopped`.
 - With `--once`, prints `processed=<N>`.
 
 The daemon loads `config.toml` and all agents, opens the database, binds the IPC
-socket, and syncs declarative schedules. It fails when configuration is invalid
-or when another live daemon owns the socket.
+socket, syncs declarative schedules and watchers, and starts the watcher loop. It
+fails when configuration is invalid or when another live daemon owns the socket.
 
 ### `kairo daemon status`
 
-Reports whether the daemon is running for the current home and socket. It reads
-the live IPC socket and does not start a new daemon.
+Reports whether the daemon is running for the current home and socket. Output:
+`daemon status=running`. Exits 1 when no daemon answers.
 
 ### `kairo daemon stop`
 
-Sends `Shutdown` over IPC and waits for a graceful stop. It is blocked while
-`KAIRO_RUN_TOKEN` is present in the environment.
+Sends `Shutdown` over IPC and waits for a graceful stop. Output:
+`daemon stopped`. Blocked while `KAIRO_RUN_TOKEN` is present.
 
 ### `kairo emit`
 
@@ -121,10 +120,9 @@ kairo emit --agent <AGENT_ID> --type <EVENT_TYPE>
 ```
 
 - `--agent` must match a configured agent.
-- `--type` is an arbitrary event type string (for example `message` or `timer`).
+- `--type` is an arbitrary event type string.
 - `--entity` scopes the event and its entity lock.
-- `--dedup` deduplicates by `(agent_id, dedup_key)`; the unique constraint is in
-  SQLite.
+- `--dedup` deduplicates by `(agent_id, dedup_key)`.
 - `--priority` defaults to `50`; higher values are claimed first.
 - `--json` defaults to `{}` and must be valid JSON.
 
@@ -142,15 +140,16 @@ live daemon.
 - If nothing is ready, prints `NO_EVENTS` and exits `0`.
 - Otherwise it claims the event, writes the session token to
   `<home>/sessions/<AGENT_ID>.token` (`0600`, directory `0700`), and prints the
-  `run_id`, `agent`, and `lease_secs` followed by the full prompt. The token
-  itself is never printed. With `--json`, the same data is printed as a JSON
-  object.
-- If a run is already active for the agent, it fails with `active_run_exists`
-  and does not extend the previous lease. Close the previous run with
+  run id, agent, lease, and the full Partner Context Brief. The token is never
+  printed. With `--json`, the same data is printed as a JSON object without the
+  token.
+- If a run is already active, it fails with `active_run_exists` and does not
+  extend the previous lease. Close the previous run with
   `kairo run finish --agent <AGENT_ID> --status done|waiting|escalated --summary "<handoff>"`
   before claiming another event.
 
-The claim uses `session.lease_secs` (`10..=86400`, default `300`).
+The claim uses `session.lease_secs` (default `1800`). The daemon renews it while
+the attached session PID is alive.
 
 ### `kairo wait`
 
@@ -158,16 +157,16 @@ The claim uses `session.lease_secs` (`10..=86400`, default `300`).
 kairo wait --agent <AGENT_ID> [--timeout <DUR>] [--json]
 ```
 
-Blocking variant of `next`. It waits until an event or timer is ready and then
-claims it with the same output and token behavior. `--timeout` defaults to `60`
-seconds, with a maximum of `3600` seconds. On timeout it prints `NO_EVENTS` and
-exits `0`.
+Blocking variant of `next`. It waits until an event, timer, or watcher trigger is
+ready and then claims it with the same output and token behavior. `--timeout`
+defaults to `60` seconds, with a maximum of `3600` seconds. On timeout it prints
+`NO_EVENTS` and exits `0`.
 
 `kairo wait` has the same `active_run_exists` behavior as `next`.
 
-`mem`, `schedule`, and `run` are agent commands: they require a live daemon and
-a valid run token (an explicit `KAIRO_RUN_TOKEN`, or `--agent` to read the
-session token). They never open SQLite directly.
+`mem`, `schedule`, `run`, and `thread` are agent commands: they require a live
+daemon and a valid run token (an explicit `KAIRO_RUN_TOKEN`, or `--agent` to read
+the session token). They never open SQLite directly.
 
 ### `kairo mem query`
 
@@ -176,11 +175,9 @@ kairo mem query <QUERY> [--agent <AGENT_ID>] [--entity <ENTITY_ID>]
                        [--limit <N>]
 ```
 
-Searches FTS5 for the run's agent. The default limit is `5`; the daemon clamps
-it to `1..=50`. With `--entity`, results are filtered to that entity. Without
-it, the search spans all of the agent's memories. A query with no searchable
-terms falls back to recent memories. Output is one line per memory:
-`<id> [<kind>] (<entity|global>) <content>`, or `no memories`.
+Searches FTS5 for the run's agent. The default limit is `5`; the daemon clamps it
+to `1..=50`. With `--entity`, results are filtered to that entity. Output is one
+line per memory: `<id> [<kind>] (<entity|global>) <content>`, or `no memories`.
 
 ### `kairo mem put`
 
@@ -192,36 +189,37 @@ kairo mem put --kind <fact|preference|decision|lesson>
 
 - Content must be non-empty after trimming and at most 4096 characters.
 - `--confidence` defaults to `0.8` and must be finite in `[0, 1]`.
-- `--ttl` accepts `s`, `m`, `h`, or `d` suffixes (`30m`, `24h`, `7d`); the value
-  must be greater than zero.
-- Without `--entity`, the run's entity is used (or global when the run is
-  global).
-- The source run id is recorded.
+- `--ttl` accepts `s`, `m`, `h`, or `d` suffixes; the value must be greater than
+  zero.
+- Without `--entity`, the run's entity is used, or global when the run is global.
 
 Output: `id=<memory_id> status=saved`.
 
 ### `kairo schedule add`
 
 ```
-kairo schedule add [--agent <AGENT_ID>] [--in <DUR> | --cron <EXPR>]
+kairo schedule add [--agent <AGENT_ID>]
+                   [--in <DUR> | --at <TIME> | --between <START..END> | --cron <EXPR>]
                    --type <EVENT_TYPE> --reason <REASON>
                    [--entity <ENTITY_ID>] [--json <PAYLOAD>]
 ```
 
-Exactly one of `--in` and `--cron` is required. `--in` uses the same duration
-syntax as TTL (`1s`, `15m`, `24h`). `--cron` accepts 5, 6, or 7 fields in UTC.
+Exactly one of `--in`, `--at`, `--between`, and `--cron` is required.
 
-- `--json` must be a JSON value and is limited to 16 KiB; when it is an object
-  without a `reason`, the `--reason` value is added.
-- Without `--json`, the payload is `{"reason":"<reason>"}`.
-- Without `--entity`, the run's entity is used.
-- The new event's `wakeup_depth` is the current depth plus one and must not
-  exceed the agent's `max_wakeups_chain`.
+- `--in`: composite duration such as `1h30m`, `2d4h`, or `45m`.
+- `--at`: `"14:30"` or `"tomorrow 09:15"` in local time when `agent.timezone`
+  is omitted, otherwise in the agent timezone.
+- `--between`: a time window such as `"09:00..12:00"`, interpreted in the agent
+  timezone (local by default); the daemon picks a time inside it.
+- `--cron`: a 5, 6, or 7-field expression. It follows `agent.timezone`: local
+  when the agent was created by `kairo agent create`, but UTC when
+  `agent.timezone` is omitted for backward compatibility.
 
-Output: `id=<schedule_id> next_run_at=<epoch_ms>`.
-
-Schedules created here use `sch_*` IDs. Declarative schedules from
-`agent.toml` use `cfg:*` IDs and are managed by the operator.
+`--at` and `--between` use local time even when `agent.timezone` is omitted.
+`kairo agent create` writes `timezone = "local"`, so cron is local for new
+agents. The payload is validated, limited to 16 KiB, and receives the `--reason`
+value when it is an object without a `reason`. Output:
+`id=<schedule_id> next_run_at=<epoch_ms>`.
 
 ### `kairo schedule cancel`
 
@@ -229,8 +227,8 @@ Schedules created here use `sch_*` IDs. Declarative schedules from
 of the run's agent. Output: `id=<id> status=cancelled`.
 
 IDs starting with `cfg:` are operator configuration and cannot be cancelled
-over IPC; the daemon returns `forbidden`. Edit `agent.toml` and restart the
-daemon to remove that pulse.
+over IPC; the daemon returns `forbidden`. Edit `agent.toml` and let the daemon
+resync.
 
 ### `kairo schedule list`
 
@@ -238,15 +236,18 @@ daemon to remove that pulse.
 kairo schedule list [--agent <AGENT_ID>]
 ```
 
-Lists enabled schedules of the run's agent, ordered by `next_run_at`. Config
-schedules appear with their `cfg:<agent_id>:<schedule_id>` ID. Output is
-`no schedules` or a table:
+Lists enabled schedules of the run's agent in local time, ordered by
+`next_run_at`. Config schedules appear with their `cfg:<agent_id>:<schedule_id>`
+ID. One-shot schedules show `-` for the cron/spec column.
+
+Output is `no schedules` or a table:
 
 ```
-ID  NEXT_RUN_AT  TYPE  ENTITY  CRON
+ID  NEXT_RUN_AT  TYPE  ENTITY  RHYTHM
 ```
 
-`CRON` is `-` for one-shot schedules.
+`NEXT_RUN_AT` is readable local time with offset and a relative hint, for example
+`2026-12-14 14:30 +01:00 (in 1h30m)`.
 
 ### `kairo run heartbeat`
 
@@ -255,9 +256,9 @@ kairo run heartbeat [--agent <AGENT_ID>]
 ```
 
 Renews the lease of the active session run explicitly. Any session call also
-renews the lease; this command exists for a session that is doing long local
-work between Kairo calls. If the lease already expired, the token is revoked and
-the daemon returns `lease_expired`.
+renews the lease, and the daemon renews automatically while the attached PID is
+alive. If the lease already expired, the token is revoked and the daemon returns
+`lease_expired`.
 
 ### `kairo run finish`
 
@@ -278,21 +279,28 @@ The summary is whitespace-normalized and limited to 300 characters.
 
 ```
 kairo agent create <ID> [--role <TEXT> | --role-file <PATH>]
+                        [--every <RANGE>] [--window <WINDOW>]
+                        [--active-hours <WINDOW>] [--timezone <TZ>]
                         [--pulse <CRON>] [--pulse-reason <TEXT>]
                         [--delivery pull|wake] [--wake-cmd <CMD>]
                         [--always-on]
 ```
 
 Creates `agents/<ID>/agent.toml`, `workspaces/<ID>/`, and optionally
-`agents/<ID>/ROLE.md`, then sends `ReloadAgents` so the daemon picks the agent
-up without a restart.
+`agents/<ID>/ROLE.md`, then sends `ReloadAgents` without restarting the daemon.
 
 - `--role` or `--role-file` writes `ROLE.md`.
-- `--pulse` adds a declarative `[[schedules]]` entry with `cron = <CRON>`;
-  `--pulse-reason` sets its reason.
+- `--every` creates an organic schedule such as `"45m..90m"`;
+  `--active-hours` limits it, for example `"08:30-20:00"`.
+- `--window` creates a daily window such as `"09:00-12:00"`.
+- `--timezone` accepts `"local"` (default), `"UTC"`, or an offset such as
+  `"+01:00"`. New agents are written with `timezone = "local"`.
+- `--pulse` adds a cron schedule instead.
 - `--delivery` defaults to `pull`; use `--wake-cmd` with `wake`.
 - `require_attach` is written as `true`, so the agent waits for `kairo attach`.
   `--always-on` writes `false` instead.
+
+Output: `agent=<id> created`.
 
 ### `kairo agent role`
 
@@ -301,13 +309,14 @@ kairo agent role <ID> [--set <TEXT> | --file <PATH> | --stdin]
 ```
 
 With no update flag, prints `agents/<ID>/ROLE.md`. With one of `--set`, `--file`,
-or `--stdin`, replaces it. The role is injected as `# Role` in the run prompt and
-returned whole by `kairo attach`.
+or `--stdin`, replaces it. The role is injected as `# Role` and returned whole by
+`kairo attach`.
 
 ### `kairo agent delete`
 
 `kairo agent delete <ID>` removes the agent, detaches any live session, sends
-`ReloadAgents`, and disables the agent's orphan `cfg:*` schedules.
+`ReloadAgents`, and disables the agent's orphan `cfg:*` schedules and config
+watchers.
 
 ### `kairo agent list|pause|resume`
 
@@ -325,25 +334,34 @@ returned whole by `kairo attach`.
 - `active`: an always-on agent without a live attachment;
 - `paused`: the agent mode is `paused`.
 
-The other commands output `agent=<id> mode=<mode>`.
-
 ### `kairo attach`
 
 ```
 kairo attach <ID> [--pid <PID>] [--wake-cmd <CMD>] [--json]
 ```
 
-Registers a live session for the agent in `session_attachments`, tied to the
-host session PID. The PID is detected automatically by walking up past `sh -c`
-and `bash -c` subshells; `--pid` overrides the detection. `--wake-cmd` overrides
-the agent's wake command for this attachment.
+Registers a live session for the agent in `session_attachments`, tied to the host
+session PID. The PID is detected automatically by walking up past `sh -c` and
+`bash -c` subshells; `--pid` overrides the detection.
 
-The command returns the resume package:
+The command chooses the wake channel in this order:
 
-- `ROLE.md`;
+1. `--wake-cmd` on the attach command;
+2. a `session.wake_cmd` already configured in `agent.toml` with
+   `delivery = "wake"` (`wake=config`);
+3. auto-detection of OpenCode through `OPENCODE_SESSION_ID` or a single session
+   in the current directory, or tmux (`wake=auto(...)`);
+4. otherwise `wake=pull`, and the session uses `kairo wait`.
+
+The selected channel uses the built-in `kairo wake-driver` without a shell.
+
+The command returns the Partner Context Brief plus the resume package:
+
+- `# Now` in local time, `# Role`, `# Open Threads`, `# Recent Memories`,
+  `# Active Watchers & Rhythm`, `# Skill Catalog`, and `# Event`;
 - the last 5 runs;
 - the 10 most recent memories;
-- active schedules;
+- enabled watchers and active schedules;
 - pending events.
 
 With `--json`, the package is printed as a JSON object. When the host PID exits,
@@ -352,8 +370,63 @@ the daemon removes the attachment automatically and the agent goes `offline`.
 ### `kairo detach`
 
 `kairo detach <ID>` removes the live attachment explicitly. An agent with
-`require_attach = true` then goes `offline`; wakes are suppressed and its cron
-pulses are skipped.
+`require_attach = true` then goes `offline`; wakes, pulses, and watchers are
+paused, and external events stay queued.
+
+### `kairo watch add`
+
+```
+kairo watch add <AGENT> [--id <WID>] --cmd "<check>" --every <DUR>
+                  [--mode on_change|non_empty] [--type <EVENT_TYPE>]
+                  [--entity <ID>] [--reason "<TEXT>"]
+                  [--active-hours "<WINDOW>"] [--emit-initial]
+```
+
+Adds an ambient watcher and hot-reloads the agent. The default mode is
+`on_change`; `--type` defaults to `watcher_triggered`. `--every` requires at
+least `10s`. The command costs zero tokens while idle and emits only when the
+mode triggers. Operator command; blocked while `KAIRO_RUN_TOKEN` is present.
+
+### `kairo watch remove`
+
+`kairo watch remove <WATCHER_ID>` removes a watcher and hot-reloads the agent.
+Operator command; blocked while `KAIRO_RUN_TOKEN` is present.
+
+### `kairo watch list`
+
+`kairo watch list [--agent <ID>]` lists watchers with ID, agent, interval, mode,
+next check, and last result. Read-only.
+
+### `kairo thread add`
+
+```
+kairo thread add --agent <ID> --title "<TITLE>"
+                 [--priority low|normal|high] [--entity <ID>]
+                 [--next-step "<TEXT>"] [--notes "<TEXT>"]
+```
+
+Creates a persistent thread. Output: `id=<thread_id> status=open`.
+
+### `kairo thread update`
+
+```
+kairo thread update --agent <ID> <THREAD_ID>
+                    [--status open|waiting|blocked|done]
+                    [--priority low|normal|high]
+                    [--next-step "<TEXT>"] [--notes "<TEXT>"]
+```
+
+Updates a thread. Closing through update or `kairo thread close` keeps the record
+for history.
+
+### `kairo thread close`
+
+`kairo thread close --agent <ID> <THREAD_ID>` marks a thread `done`.
+
+### `kairo thread list`
+
+`kairo thread list --agent <ID> [--all]` lists open, waiting, and blocked
+threads. `--all` includes closed threads.
 
 ### `kairo runs tail`
 
@@ -361,8 +434,8 @@ pulses are skipped.
 kairo runs tail [--agent <ID>] [--limit <N>]
 ```
 
-Lists the most recent runs (default limit `20`), newest `started_at` first.
-Output starts with:
+Lists the most recent runs (default limit `20`), newest `started_at` first. Output
+starts with:
 
 ```
 ID  AGENT  STATUS  STAGE  TOKENS_IN  TOKENS_CACHED  TOKENS_OUT  COST_USD  STARTED_AT  FINISHED_AT
@@ -399,6 +472,18 @@ TOTAL  -  <runs>  <tokens_in>  <tokens_cached>  <tokens_out>  <cost>
 
 Costs are printed with six decimal places.
 
+## Partner Context Brief
+
+`kairo next`, `kairo wait`, and `kairo attach` return:
+
+- `# Now`: local date, time, timezone, and offset;
+- `# Role`: the escaped `ROLE.md` content;
+- `# Open Threads`: open, waiting, and blocked threads;
+- `# Recent Memories`: recent durable memories;
+- `# Active Watchers & Rhythm`: enabled watchers and upcoming pulses;
+- `# Skill Catalog`: configured skill files;
+- `# Event`: the claimed event and its untrusted payload.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -411,13 +496,13 @@ Costs are printed with six decimal places.
 
 | Variable | Used by | Meaning |
 | --- | --- | --- |
-| `KAIRO_HOME` | CLI/daemon/wake command | Kairo home |
-| `KAIRO_SOCKET` | CLI/daemon/wake command | IPC socket path |
+| `KAIRO_HOME` | CLI/daemon | Kairo home |
+| `KAIRO_SOCKET` | CLI/daemon | IPC socket path |
 | `KAIRO_RUN_TOKEN` | CLI | Explicit run token; its presence triggers the admin gate and blocks `next`/`wait` |
 | `KAIRO_AGENT_ID` | wake command | Current agent id |
 | `KAIRO_EVENT_ID` | wake command | Event id that triggered the wake |
-| `KAIRO_EVENT_TYPE` | wake command | Event type (also present in the stdin JSON) |
-| `KAIRO_ENTITY_ID` | wake command | Entity id, when the event is entity-scoped |
+| `KAIRO_EVENT_TYPE` | wake command | Event type |
+| `KAIRO_ENTITY_ID` | wake command | Entity id, when scoped |
 | `KAIRO_PENDING_COUNT` | wake command | Ready events for the agent at wake time |
 
 `[llm].api_key_env` names an additional daemon environment variable, for example

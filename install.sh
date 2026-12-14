@@ -118,4 +118,12 @@ case ":${PATH}:" in
         ;;
 esac
 
-printf 'next: kairo install\n'
+if [ "${KAIRO_SKIP_SKILL_INSTALL:-0}" != "1" ]; then
+    "${INSTALL_DIR}/kairo" install \
+        || err "failed to install the Kairo skill (set KAIRO_SKIP_SKILL_INSTALL=1 to skip)"
+    printf 'Skill installed for Claude Code, Codex, Antigravity, OpenCode, and ~/.agents/skills.\n'
+else
+    printf 'Skill install skipped (KAIRO_SKIP_SKILL_INSTALL=1). Run kairo install when ready.\n'
+fi
+
+printf 'Next: kairo daemon status || kairo daemon start --background\n'

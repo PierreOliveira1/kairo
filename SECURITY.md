@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Kairo is pre-1.0. Security fixes are provided for the latest `0.1.x` line on the
+Kairo is pre-1.0. Security fixes are provided for the latest `0.2.x` line on the
 `main` branch. Older revisions and forks are not supported.
 
 ## Reporting a vulnerability
@@ -38,11 +38,13 @@ In scope:
 
 - the `kairo` daemon, CLI, database, IPC protocol, and session lifecycle;
 - the `<untrusted_event_data>` prompt boundary and event/entity isolation;
-- session claims, leases, heartbeats, run completion, and session token files;
+- session claims, leases, automatic lease renewal, run completion, and session
+  token files;
 - workspace containment for agents;
-- operator shell exceptions: `session.wake_cmd`, hook shell targets, and
-  `triage.prefilter_cmd`;
-- triage, memory, budgets, schedules, and circuit breakers;
+- operator shell exceptions: `session.wake_cmd`, hook shell targets,
+  `triage.prefilter_cmd`, and watcher commands;
+- the built-in `kairo wake-driver`, which runs without a shell;
+- triage, memory, budgets, schedules, watchers, threads, and circuit breakers;
 - the systemd and launchd templates when used as documented.
 
 Out of scope:
@@ -52,7 +54,7 @@ Out of scope:
   where Kairo claims a specific boundary;
 - the harness's own tools, MCP servers, plugins, or model behavior;
 - denials of service caused by operator-configured hooks, prefilter commands,
-  wake commands, or the harness;
+  wake commands, watcher commands, or the harness;
 - physical access, stolen unlocked sessions, or compromised build machines.
 
 ## Threat model summary
@@ -72,11 +74,18 @@ Implemented defenses include:
   commands blocked while the variable is set;
 - workspace containment: an agent workspace cannot contain `..`, be the home, an
   ancestor of it, `<home>/sessions`, `<home>/agents`, or a path inside either;
-- operator shell exceptions (`session.wake_cmd`, hook shell targets, and
-  `triage.prefilter_cmd`) that run with `env_clear()`, their own process group
-  (`setsid`/`killpg`), a short timeout, and no interpolation of untrusted event
-  data (only `{{agent_id}}`, validated by `^[A-Za-z0-9_-]{1,64}$`, plus
+- operator shell exceptions (`session.wake_cmd`, hook shell targets,
+  `triage.prefilter_cmd`, and watcher commands) that run with `env_clear()`,
+  their own process group (`setsid`/`killpg`), and a short timeout; watcher
+  stdout is capped at 16 KiB, and untrusted event data is never interpolated into
+  the command (only `{{agent_id}}`, validated by `^[A-Za-z0-9_-]{1,64}$`, plus
   metadata through environment variables and JSON on stdin);
+- the built-in `kairo wake-driver`, which executes direct argv without a shell
+  and with a cleared environment;
+- watchers as operator configuration: `watch add` and `watch remove` are blocked
+  while `KAIRO_RUN_TOKEN` is present, and `watch list` is read-only;
+- automatic lease renewal for an attached session while its PID is alive, with a
+  default session lease of 1800 seconds;
 - `cfg:*` schedule protection: agent IPC cannot cancel them, and startup
   reconciliation only disables orphaned rows derived from `agent.toml`, never
   schedules created by agents or operators;
@@ -119,12 +128,22 @@ The full details are in [docs/security.md](docs/security.md).
   paused, no session run is active, and the cooldown has elapsed. It does not
   claim the event; the woken session calls `kairo next`.
 
-### Schedules and budgets
+### Schedules, watchers, and budgets
 
-- Cron expressions are evaluated in UTC. Budgets, cooldowns, and circuit
-  breakers use the local clock and process wall time.
-- Only schedules derived from `agent.toml` are reconciled at startup. Schedules
-  created with `kairo schedule add` remain until cancelled or fired.
+- Schedules are evaluated in the agent's configured timezone: `local` by default,
+  `UTC`, or a fixed offset. Budgets, cooldowns, and circuit breakers use the
+  process wall clock.
+- Only schedules and watchers derived from `agent.toml` are reconciled at startup.
+  Schedules created with `kairo schedule add` remain until cancelled or fired.
+- Watcher commands are trusted operator code. A malicious command in
+  `agent.toml` or added with `kairo watch add` is equivalent to arbitrary code
+  execution as the daemon user.
+
+### Wake driver
+
+- The built-in `kairo wake-driver` does not use a shell; it executes a direct
+  argv channel selected by `kairo attach`. A custom `--wake-cmd` is operator
+  configuration and keeps the shell boundary described above.
 
 ### Platforms
 
@@ -141,7 +160,7 @@ The full details are in [docs/security.md](docs/security.md).
   need isolation from the harness.
 - Keep LLM API keys in the harness environment or in a `0600` environment file;
   Kairo does not store model credentials.
-- Review every `session.wake_cmd`, hook, and `triage.prefilter_cmd` entry before
-  deployment; never derive them from event content.
+- Review every `session.wake_cmd`, hook, `triage.prefilter_cmd`, and watcher
+  command before deployment; never derive them from event content.
 - Keep the sessions directory private and remove stale tokens after abnormal
   session shutdowns.

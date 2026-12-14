@@ -5,6 +5,80 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-14
+
+Kairo becomes an organic and spontaneous autonomy partner. Any live harness can
+run any role through `ROLE.md`, with local-time rhythm, ambient watchers,
+persistent threads, zero-config wake, and a smart session lease.
+
+### Added
+
+#### Partner runtime
+
+- Partner Context Brief on `kairo next`, `kairo wait`, and `kairo attach` with
+  `# Now`, `# Role`, `# Open Threads`, `# Recent Memories`,
+  `# Active Watchers & Rhythm`, `# Skill Catalog`, and `# Event`.
+- Persistent threads with `kairo thread add|update|close|list`, carrying goals,
+  blockers, priorities, notes, and next steps across wakes and sessions.
+- Smart silence guidance for organic check-ins: update state quietly and finish
+  with an all-clear summary when nothing needs human attention.
+- Generic partner roles: the same runtime supports engineering, production
+  ops/SRE, growth, research, support, or any other mission described in
+  `ROLE.md`.
+
+#### Organic time and rhythm
+
+- `timezone = "local"` by default for new agents, with `"local"`, `"UTC"`, or
+  fixed offsets such as `"+01:00"`.
+- Composite durations such as `1h30m`, `2d4h`, and `45m`.
+- Human scheduling with `kairo schedule add --in 1h30m`, `--at "14:30"`,
+  `--at "tomorrow 09:15"`, `--between "09:00..12:00"`, or `--cron`.
+- Declarative `[[schedules]]` with exactly one of `cron`, `every`
+  (`"45m..90m"`), or `window` (`"09:00-12:00"`), plus `active_hours`, `days`,
+  and per-schedule `timezone`.
+- `kairo schedule list` prints readable local times with offsets and relative
+  hints.
+
+#### Ambient watchers
+
+- `[[watchers]]` in `agent.toml` with `id`, `cmd`, `every`,
+  `mode = "on_change" | "non_empty"`, `event_type`, `entity`, `reason`,
+  `active_hours`, `emit_initial`, and `enabled`.
+- `kairo watch add|remove|list`; watchers cost zero tokens while idle and emit
+  only on a real change or a non-empty result.
+- Operator-controlled watcher commands with `env_clear()`, a 15-second timeout,
+  a dedicated process group, and a 16 KiB stdout cap.
+- `watch add` and `watch remove` are blocked by the admin gate while
+  `KAIRO_RUN_TOKEN` is present; `watch list` is read-only.
+
+#### Zero-config wake and smart lease
+
+- `kairo attach` detects OpenCode and tmux and configures push wake through the
+  built-in `kairo wake-driver`, with `pull` and `--wake-cmd` fallbacks.
+- The default session lease is 1800 seconds, and the daemon renews it
+  automatically while the attached session PID is alive.
+- `kairo run heartbeat` remains available for explicit renewals but is no longer
+  a required manual ceremony.
+
+#### Install and upgrade
+
+- `install.sh` now runs `kairo install` after installing the binary, unless
+  `KAIRO_SKIP_SKILL_INSTALL=1` is set.
+- `kairo install --client claude|codex|antigravity|opencode|agents|all`
+  installs the skill in Claude Code, Codex, Antigravity, OpenCode, and the
+  universal `~/.agents/skills` directory.
+- `kairo upgrade` refreshes installed skills after a real upgrade.
+
+#### Storage
+
+- SQLite schema v3 with nine regular tables plus the `memories_fts` index:
+  `events`, `entity_locks`, `runs`, `memories`, `schedules`,
+  `agent_overrides`, `session_attachments`, `threads`, and `watchers`.
+- Schedules store a structured `spec_json` alongside `cron_expr`, so cron,
+  every, and window rhythms survive migrations.
+- Watchers persist their last hash, excerpt, check time, and next check in
+  SQLite; threads persist status, priority, entity, notes, and next step.
+
 ## [0.1.0] - 2026-12-13
 
 First public release. Kairo is a lean, always-on autonomy kernel for live AI

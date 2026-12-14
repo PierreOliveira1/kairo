@@ -7,21 +7,19 @@ Kairo reads two TOML sources from the Kairo home:
 ├── config.toml              # daemon behavior and optional model access
 ├── agents/
 │   └── <agent-id>/
-│       ├── agent.toml       # identity, session, budget, triage, schedules, hooks
-│       └── ROLE.md          # optional role text, injected as # Role
+│       ├── agent.toml       # identity, timezone, session, budget, triage, schedules, watchers, hooks
+│       └── ROLE.md          # partner mission, judgment, initiative, and limits
 ├── skills/
 ├── workspaces/
 ├── sessions/
 │   └── <agent-id>.token     # 0600, written by kairo next/wait
-├── kairo.db
+├── kairo.db                 # schema v3
 └── daemon.sock
 ```
 
-`kairo init` creates a working `config.toml` and
-`agents/example/agent.toml` without overwriting existing files. `kairo install`
-does the same and also writes the conversational skill for Claude Code or the
-agents directory. The daemon does not start with invalid configuration: loading
-is strict and errors are surfaced.
+`kairo init` and `kairo install` create a working `config.toml` and
+`agents/example/agent.toml` without overwriting existing files. The daemon does
+not start with invalid configuration: loading is strict and errors are surfaced.
 
 ## `config.toml`
 
@@ -42,7 +40,7 @@ hygiene_cron = "0 3 * * *"
 | `heartbeat_secs` | integer | `20` | Must be `>= 1` and `heartbeat_secs * 2 <= lease_secs` |
 | `max_concurrent_runs` | integer | `4` | Must be `>= 1` |
 | `log_format` | string | `"pretty"` | `"pretty"` or `"json"` |
-| `hygiene_cron` | string or absent | absent | When present, a valid 5/6/7-field cron expression in UTC |
+| `hygiene_cron` | string or absent | absent | When present, a valid 5/6/7-field cron expression |
 
 Logs always go to **stderr**. `log_format = "json"` emits one JSON object per
 line; `"pretty"` is human-readable.
@@ -66,8 +64,8 @@ price_out_per_mtok = 1.6
 | `base_url` | Base URL of the OpenAI-compatible endpoint |
 | `api_key_env` | Name of the daemon environment variable that holds the API key; the name must not start with `KAIRO_` |
 | `model` | Model name used by triage and hygiene |
-| `price_in_per_mtok` | USD per million input tokens, used by `kairo cost report` |
-| `price_out_per_mtok` | USD per million output tokens, used by `kairo cost report` |
+| `price_in_per_mtok` | USD per million input tokens |
+| `price_out_per_mtok` | USD per million output tokens |
 
 Kairo never stores the key in `config.toml` or in SQLite. The daemon resolves
 `api_key_env` from its own environment at request time. When `[llm]` is absent,
@@ -79,13 +77,14 @@ prefilter and circuit breakers still run.
 Each agent lives in `agents/<directory>/agent.toml`. `kairo agent list` and the
 daemon load all files under `agents/*/agent.toml`.
 
-### Identity
+### Identity and timezone
 
 ```toml
 [agent]
 id = "example"
 mode = "active"
 workspace = "workspaces/example"
+timezone = "local"
 skills = ["skills/core-always-on.md", "skills/memory-hygiene.md"]
 ```
 
@@ -93,21 +92,17 @@ skills = ["skills/core-always-on.md", "skills/memory-hygiene.md"]
 | --- | --- | --- | --- |
 | `agent.id` | yes | — | 1–64 characters: `A-Z`, `a-z`, `0-9`, `_`, `-` |
 | `agent.mode` | no | `"active"` | `"active"` or `"paused"` |
-| `agent.workspace` | yes | — | Absolute or relative to `<KAIRO_HOME>`; cannot contain `..`, be the home or an ancestor of it, or overlap `<home>/sessions` or `<home>/agents` |
+| `agent.workspace` | yes | — | Absolute or relative to `<KAIRO_HOME>`; cannot contain `..`, be the home or an ancestor, or overlap `<home>/sessions` or `<home>/agents` |
+| `agent.timezone` | no | omitted | `"local"`, `"UTC"`, or a fixed offset such as `"+01:00"` or `"-05:00"`. When omitted, `every`, `window`, `--at`, and `--between` use local time, but `cron` stays UTC for backward compatibility |
 | `agent.skills` | no | `[]` | Paths absolute or relative to `<KAIRO_HOME>` |
 
 `kairo agent pause <id>` and `kairo agent resume <id>` persist an override in
 SQLite. A paused agent releases no work.
 
-### Role
-
-`agents/<id>/ROLE.md` is optional identity text: who the agent is, what it owns,
-and how it should approach work. It is not a hard rule engine. The daemon
-injects it as `# Role` into the run prompt and `kairo attach` returns it whole.
-
-`kairo agent create --role <TEXT>` or `--role-file <PATH>` writes the file, and
-`kairo agent role <id> --set|--file|--stdin` shows or replaces it. Manual agents
-can omit `ROLE.md`; the prompt then has no `# Role` section.
+`kairo agent create` writes `timezone = "local"` by default. A hand-written or
+migrated `agent.toml` may omit `agent.timezone`; in that case `cron` remains in
+UTC for backward compatibility, while `every`, `window`, `--at`, and `--between`
+use local time. Set `timezone = "local"` explicitly to make cron local too.
 
 ### Budget and circuit breakers
 
@@ -134,144 +129,174 @@ declarative config schedules use `wakeup_depth = 0` and do not consume it.
 ```toml
 [session]
 delivery = "pull"
-lease_secs = 300
+lease_secs = 1800
 wake_cooldown_secs = 10
-# Required only for delivery = "wake":
+require_attach = true
+# Required only for delivery = "wake" when no attach override is used:
 # wake_cmd = "tmux send-keys -t kairo 'kairo next --agent {{agent_id}}' Enter"
 ```
 
 | Key | Required | Default | Rules |
 | --- | --- | --- | --- |
 | `delivery` | no | `"pull"` | `"pull"` or `"wake"` |
-| `wake_cmd` | when `delivery = "wake"` | absent | Operator shell command template; only `{{agent_id}}` is substituted; must return quickly (killed after 15 s) |
+| `wake_cmd` | when `delivery = "wake"` | absent | Operator shell command template; only `{{agent_id}}` is substituted; killed after 15 s |
 | `wake_cooldown_secs` | no | `10` | Minimum seconds between wake commands for the same agent |
-| `lease_secs` | no | `300` | Session lease in seconds; must be within `10..=86400` (24 h) |
-| `require_attach` | no | `false` for manual files; `true` for agents created by `kairo agent create` | When `true`, the agent is `offline` until `kairo attach`; wakes are suppressed and cron pulses are skipped |
+| `lease_secs` | no | `1800` | Session lease in seconds; must be within `10..=86400` |
+| `require_attach` | no | `false` | When true, the agent is `offline` without a live attachment |
 
-`wake_cmd` runs through `/bin/sh -c` with a cleared environment and its own
-process group. The daemon dispatches it asynchronously: it does not block the
-daemon loop, and each agent has at most one wake in flight. The command must
-return quickly, because it is killed after 15 seconds. Do not use a blocking
-command that waits for the agent's turn or stays attached to the session; use a
-fire-and-forget trigger.
+`kairo attach <id>` chooses the wake channel in this order: `--wake-cmd`; a
+`session.wake_cmd` already configured in `agent.toml` with `delivery = "wake"`
+(`wake=config`); auto-detection of OpenCode through `OPENCODE_SESSION_ID` or a
+single session in the current directory, or tmux (`wake=auto(...)`); otherwise
+`wake=pull`. The selected channel uses the built-in `kairo wake-driver` when
+possible.
 
-Only `{{agent_id}}` is substituted, and the value must match
-`^[A-Za-z0-9_-]{1,64}$`. Event metadata is passed through `KAIRO_AGENT_ID`,
-`KAIRO_EVENT_ID`, `KAIRO_EVENT_TYPE`, `KAIRO_ENTITY_ID`,
-`KAIRO_PENDING_COUNT`, `KAIRO_HOME`, and `KAIRO_SOCKET`, plus the event JSON on
-stdin. Untrusted fields such as `event_type`, `entity_id`, and the payload are
-never interpolated into the command.
+The daemon renews the lease automatically while the attached session PID is
+alive. `kairo run heartbeat` remains available for explicit renewal, but it is not
+required during long tasks.
 
-Examples:
-
-```toml
-# Type into a tmux pane; send-keys returns immediately.
-wake_cmd = "tmux send-keys -t kairo 'kairo next --agent {{agent_id}}' Enter"
-
-# Or fire a fast webhook with a 5 s client cap.
-wake_cmd = "curl -fsS -m 5 -X POST https://ops.example.com/kairo/wake"
-```
-
-The command is fired only when a triaged event is ready, the agent is not
-paused, no session run is active, and `wake_cooldown_secs` has elapsed. It does
-not claim the event; the woken session calls `kairo next`.
-
-`lease_secs` accepts `10` to `86400` seconds (24 hours) and defaults to `300`.
-
-`require_attach` defaults to `false` in hand-written files for backward
-compatibility. `kairo agent create` writes `true` so the agent only runs while a
-session is attached; pass `--always-on` to write `false` instead. While an agent
-with `require_attach = true` has no live attachment, the daemon suppresses
-wakes, skips its cron pulses, and leaves externally emitted events queued until
-the next `kairo attach`.
-
-### Session tokens
-
-`kairo next` and `kairo wait` write the active run token to
-`<home>/sessions/<agent_id>.token` (directory `0700`, file `0600`). The token is
-never printed by `next` or `wait`. Agent commands accept `--agent <id>` to
-resolve that token; if `KAIRO_RUN_TOKEN` is present, it always wins, `--agent` is
-ignored, and admin commands are blocked.
-
-### Triage
-
-`[triage]` is optional:
-
-```toml
-[triage]
-enabled = true
-model = "gpt-4.1-mini"
-prefilter_cmd = "./classify.sh"
-```
-
-| Key | Type | Rules |
-| --- | --- | --- |
-| `enabled` | boolean | Turns model and prefilter triage on or off for this agent |
-| `model` | string, optional | Overrides `[llm].model` for triage requests |
-| `prefilter_cmd` | string, optional | Operator shell command; exit `10` means ignore, exit `0` continues, any other result logs a warning and continues |
-
-The prefilter runs through `/bin/sh -c` with a cleared environment and a
-10-second timeout. It receives the event JSON on stdin. Model triage is
-available only when `[llm]` is configured; without it, the deterministic
-prefilter and circuit breakers still apply.
-
-The triage model answers with strict JSON:
-
-```json
-{"decision":"ignore|defer|execute_fast|escalate","reason":"...","defer_minutes":null,"response":null}
-```
-
-- `ignore`: finish with `ignored`.
-- `defer`: return the event to the queue; `defer_minutes` is clamped to
-  `1..=1440`, default `15`.
-- `execute_fast`: finish as done with the model's short response.
-- `escalate`: mark the event ready for the live session to claim.
-
-Triage budgets: the prefilter has a 10-second timeout, and the model request has
-a bounded timeout and output size. The API key comes from `[llm].api_key_env`.
-
-### Proactive schedules
-
-`agent.toml` may declare repeatable cron pulses:
+### Schedules
 
 ```toml
 [[schedules]]
-id = "daily-pipeline-check"
-cron = "0 13 * * 1-5"
+id = "ambient-checkin"
+event_type = "partner_checkin"
+every = "2h..4h"
+active_hours = "09:00-19:00"
+reason = "Review open threads and the real world"
+
+[[schedules]]
+id = "morning-focus"
 event_type = "proactive_check"
-entity = "team:growth"                  # optional
-reason = "Review stalled leads and open campaigns"
-payload_json = '{"source":"config"}'    # optional
-enabled = true                          # default
+window = "09:00-11:30"
+days = "mon-fri"
+reason = "Plan the day"
 ```
 
-| Key | Required | Default | Rules |
-| --- | --- | --- | --- |
-| `id` | yes | — | 1–64 characters of `A-Z`, `a-z`, `0-9`, `_`, `-`; unique per agent ignoring case |
-| `cron` | yes | — | 5, 6, or 7 fields in UTC |
-| `event_type` | yes | — | Non-empty |
-| `entity` | no | absent | Entity scope for the event and its lock |
-| `reason` | no | absent | Added to an object payload that has no `reason` field |
-| `payload_json` | no | absent | Valid JSON, at most 16 KiB |
-| `enabled` | no | `true` | Whether the schedule is active |
+Each entry must set exactly one rhythm source: `cron`, `every`, or `window`.
 
-At startup, before firing due schedules, the daemon upserts every entry with the
+| Key | Required | Rules |
+| --- | --- | --- |
+| `id` | yes | 1–64 characters of `A-Z`, `a-z`, `0-9`, `_`, `-`; unique per agent ignoring case |
+| `event_type` | yes | Non-empty |
+| `cron` | one of three | 5, 6, or 7 fields |
+| `every` | one of three | Duration range such as `"45m..90m"`; must be positive |
+| `window` | one of three | Time window such as `"09:00-12:00"` |
+| `active_hours` | only with `every` | Time window such as `"08:30-20:00"` |
+| `days` | only with `window` | `mon-fri`, `sat,sun`, or a comma-separated day list |
+| `timezone` | no | Per-schedule override: `"local"`, `"UTC"`, or `±HH:MM`. Without a per-schedule or agent timezone, `cron` uses UTC, while `every` and `window` use local time |
+| `entity` | no | Entity scope for the event and its lock |
+| `reason` | no | Added to an object payload that has no `reason` field |
+| `payload_json` | no | Valid JSON, at most 16 KiB |
+| `enabled` | no | Default `true` |
+
+At startup and after a hot reload, the daemon upserts every entry with the
 deterministic ID `cfg:<agent_id>:<schedule_id>`, `wakeup_depth = 0`, and no
 creating run. `wakeup_depth = 0` means config pulses do not count against
 `budget.max_wakeups_chain`.
 
 Sync is idempotent:
 
-- An enabled entry with the same `cron` keeps its existing `next_run_at`.
-- A new entry, a changed `cron`, or a re-enabled entry gets a new
-  `next_run_at`.
-- Removing an entry and restarting the daemon sets `enabled = 0` on that
-  `cfg:*` row only. Config schedules for a removed agent are disabled as well.
-  Schedules created with `kairo schedule add` (`sch_*`) are preserved.
-- `kairo schedule cancel` refuses `cfg:*` IDs with `forbidden`; the operator
-  owns those pulses.
+- An enabled entry with the same spec keeps its existing `next_run_at`.
+- A new entry, a changed spec, or a re-enabled entry gets a new `next_run_at`.
+- Removing an entry and reloading sets `enabled = 0` on that `cfg:*` row only.
+  Config schedules for a removed agent are disabled as well. Schedules created
+  with `kairo schedule add` (`sch_*`) are preserved.
+- `kairo schedule cancel` refuses `cfg:*` IDs with `forbidden`; the operator owns
+  those pulses.
 
-`kairo schedule list` shows config schedules with their `cfg:*` IDs.
+`kairo schedule add` accepts:
+
+- `--in <DURATION>`: composite duration such as `1h30m`, `2d4h`, or `45m`;
+- `--at <TIME>`: `"14:30"` or `"tomorrow 09:15"` in local time when
+  `agent.timezone` is omitted, otherwise in the agent timezone;
+- `--between <START..END>`: a time window such as `"09:00..12:00"`, interpreted
+  in the agent timezone (local by default);
+- `--cron <EXPR>`: a 5/6/7-field expression.
+
+`kairo schedule list` prints local times with offsets and a relative hint, for
+example `2026-12-14 14:30 +01:00 (in 1h30m)`.
+
+### Watchers
+
+```toml
+[[watchers]]
+id = "api-health"
+cmd = "curl -fsS https://api.example.com/health"
+every = "5m"
+mode = "on_change"
+event_type = "watcher_triggered"
+entity = "service:api"
+reason = "Detect API health changes"
+active_hours = "08:30-20:00"
+emit_initial = false
+enabled = true
+```
+
+| Key | Required | Default | Rules |
+| --- | --- | --- | --- |
+| `id` | yes | — | 1–64 characters; unique per agent ignoring case |
+| `cmd` | yes | — | Non-empty operator command |
+| `every` | yes | — | Simple duration such as `5m`, `1h`, or `30s`; minimum `10s` |
+| `mode` | no | `"on_change"` | `"on_change"` or `"non_empty"` |
+| `event_type` | no | `"watcher_triggered"` | Non-empty event type |
+| `entity` | no | absent | Entity scope for emitted events |
+| `reason` | no | absent | Human-readable reason |
+| `active_hours` | no | absent | Time window such as `"08:30-20:00"` |
+| `emit_initial` | no | `false` | Emit once on the first observation |
+| `enabled` | no | `true` | Whether the daemon checks it |
+
+Watchers run in the daemon, cost zero tokens while idle, and wake the agent only
+when `on_change` sees a new output hash or `non_empty` sees non-whitespace.
+Stdout is capped at 16 KiB. `every` must be at least `10s`; the same minimum
+applies to `kairo watch add`. Watcher commands are operator configuration and run
+through a controlled `/bin/sh -c` with `env_clear()`, a 15-second timeout, and
+their own process group. Because the environment is cleared, watcher commands
+should use their own configuration or credential files instead of relying on
+secrets in the daemon environment.
+
+From the CLI:
+
+```bash
+kairo watch add <agent> [--id <wid>] --cmd "<check>" --every 5m \
+  [--mode on_change|non_empty] [--type watcher_triggered] \
+  [--entity <id>] [--reason "<text>"] [--active-hours "08:30-20:00"] \
+  [--emit-initial]
+kairo watch remove <watcher_id>
+kairo watch list [--agent <id>]
+```
+
+`watch add` and `watch remove` are operator commands and are blocked while
+`KAIRO_RUN_TOKEN` is present. `watch list` is read-only.
+
+### Threads
+
+Threads are persistent working state, managed over IPC with the session token:
+
+```bash
+kairo thread add --agent <id> --title "..." [--priority low|normal|high] \
+  [--entity <id>] [--next-step "..."] [--notes "..."]
+kairo thread update --agent <id> <thr_id> \
+  [--status open|waiting|blocked|done] [--priority ...] \
+  [--next-step "..."] [--notes "..."]
+kairo thread close --agent <id> <thr_id>
+kairo thread list --agent <id> [--all]
+```
+
+Open threads appear in every Partner Context Brief under `# Open Threads`.
+
+### Triage
+
+```toml
+[triage]
+enabled = true
+model = "openai/gpt-4.1-mini"
+# prefilter_cmd = "exit 0"
+```
+
+`enabled` turns on the optional model pass. `model` overrides the `[llm]` model
+for triage. `prefilter_cmd` runs first: exit `10` means ignore, exit `0`
+continues, and any other result logs a warning and continues.
 
 ### Hooks
 
@@ -291,14 +316,31 @@ execution is best-effort, uses a cleared environment, has a 15-second timeout,
 and runs in its own process group. Failures only emit a warning. Targets come
 from the operator's `agent.toml`, never from agent output.
 
+## Durations and local time
+
+Durations are composite and use `s`, `m`, `h`, and `d` units:
+
+- `45m`, `1h30m`, `2d4h`, `90s`.
+
+Time windows use `HH:MM-HH:MM` in `active_hours` and `HH:MM..HH:MM` for
+`--between`. Days use `mon-fri`, `sat,sun`, or a comma-separated list.
+
+`kairo agent create` writes `timezone = "local"` by default. When
+`agent.timezone` is omitted in a hand-written or migrated file, `cron` is
+evaluated in UTC for backward compatibility; `every`, `window`, `--at`, and
+`--between` use the local timezone. To make cron local as well, set
+`timezone = "local"` on the agent or on the individual schedule.
+
 ## Validation behavior
 
 - `config.toml` and `agent.toml` are validated when loaded.
-- Unknown enum values, missing required keys, invalid IDs, invalid cron
-  expressions, invalid durations, unsafe workspace paths, invalid schedule
-  entries, and unsafe `api_key_env` names are configuration errors.
-- Schedule errors: an invalid or duplicate `id`, an invalid cron expression, an
-  empty `event_type`, or a `payload_json` that is not valid JSON or exceeds
-  16 KiB.
+- Unknown enum values, missing required keys, invalid IDs, invalid timezones,
+  invalid durations, invalid windows, invalid schedules, invalid watchers, and
+  unsafe `api_key_env` names are configuration errors.
+- Schedule errors: an invalid or duplicate `id`, more than one or no rhythm
+  source, an invalid cron, window, duration range, or active-hours window, or an
+  invalid payload.
+- Watcher errors: an invalid or duplicate `id`, an empty `cmd`, an invalid
+  duration or active-hours window, or an empty `event_type`.
 - `load_all_agents` reads directories in sorted order and ignores directories
   without `agent.toml`.

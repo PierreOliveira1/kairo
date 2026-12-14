@@ -5,11 +5,16 @@ the whole workspace and complements the global `AGENTS.md`.
 
 ## Project shape
 
-- Four crates: `kairo-core` (domain and configuration), `kairo-db` (SQLite),
+- Four crates: `kairo-core` (domain, configuration, rhythm), `kairo-db` (SQLite),
   `kairo-ipc` (Unix socket protocol), and `kairo-cli` (daemon and CLI).
-- Session-First: a live harness claims work with `kairo next` or `kairo wait`;
-  Kairo schedules and records the work but never spawns or sandboxes the
+- Session-First and partner-oriented: a live harness claims work with
+  `kairo next` or `kairo wait`; `ROLE.md` defines any mission, while schedules,
+  watchers, threads, leases, and memory make it durable and proactive.
+- Kairo schedules and records the work but never spawns or sandboxes the
   harness.
+- Commands cover `init`, `install`, `upgrade`, `daemon`, `emit`, `next`, `wait`,
+  `mem`, `schedule` (`--in`/`--at`/`--between`/`--cron`), `thread`, `watch`,
+  `attach`, `detach`, `runs`, `hygiene`, and `cost`.
 
 ## Rust
 
@@ -25,10 +30,13 @@ the whole workspace and complements the global `AGENTS.md`.
 - Never use `/bin/sh -c` (or any shell) to run external tools.
 - Always use `Command::new(bin).args(argv)` with arguments already split.
 - The only operator-configured shell exceptions are `session.wake_cmd`, `hooks`
-  shell targets, and `triage.prefilter_cmd`; they run with `env_clear()` and
-  their own process group (`setsid`/`killpg`). Only `session.wake_cmd`
-  substitutes `{{agent_id}}` (validated); event metadata never enters the
-  command string.
+  shell targets, `triage.prefilter_cmd`, and watcher commands; they run with
+  `env_clear()`, their own process group (`setsid`/`killpg`), and a short timeout.
+  Watcher stdout is capped at 16 KiB.
+- Only `session.wake_cmd` substitutes `{{agent_id}}` (validated); event metadata
+  never enters a command string.
+- `kairo wake-driver` is not a shell exception: it executes direct argv with a
+  cleared environment.
 - Do not add new dependencies without prior agreement.
 
 ## Tests and lint

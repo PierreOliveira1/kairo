@@ -47,6 +47,13 @@ automatically. If the output says `wake=pull`, the session uses `kairo wait` or
 you can pass `--wake-cmd`. Closing the session puts the agent `offline`: pulses
 and watchers pause, but external events stay queued.
 
+`kairo watch add` watches one agent's output. `kairo source add --id <sid>
+--cmd "<command>" --every 30s` routes shared NDJSON to many agents; it is
+operator-level, so ask first. For sources, emit at most 100 events per run (a
+cursor line after the 100th is ignored so the cursor never skips discarded events);
+stdout over 256 KiB is truncated, discarding the whole run with zero events
+emitted and the cursor preserved.
+
 If the user has not defined a role, explain that without a role the partner does
 not know what to prioritize, and offer to define it now.
 

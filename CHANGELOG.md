@@ -5,6 +5,57 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-14
+
+Kairo becomes a generic multi-agent event router. Global sources poll shared
+channels in the daemon and emit NDJSON events for any number of agents, with a
+durable cursor committed atomically with the events it produced.
+
+### Added
+
+#### Global event sources
+
+- `[[sources]]` entries in `config.toml` with `id`, `cmd`, `every` (minimum
+  `5s`), and `enabled`.
+- Sources are global, not owned by one agent. One source can route events to many
+  agents by setting `agent` on each event line.
+- `kairo source add`, `kairo source remove`, and `kairo source list`; config
+  sources use deterministic `cfg:<id>` IDs and hot-reload on `ReloadAgents`.
+- Source NDJSON protocol on stdout:
+  - event lines such as
+    `{"agent":"<id>","type":"<event_type>","entity":"...","dedup":"...","priority":80,"payload":{...}}`;
+  - an optional cursor directive `{"cursor":"..."}` persisted in SQLite in the
+    same transaction as the emitted events.
+- Up to 100 event lines per run, a 16 KiB payload per event, and a 4 KiB cursor.
+  A cursor directive after the 100th event is ignored so the cursor never skips
+  discarded events; emit at most 100 events per run or a `{"cursor": ...}` line
+  after each batch.
+- A 256 KiB stdout bound; stdout above that is truncated and the whole run is
+  discarded as a failure, with zero events emitted and the cursor preserved.
+- A non-zero exit discards all events and does not advance the cursor. Unknown
+  agent IDs are ignored with a warning.
+- `source list` is available over IPC inside a run; `source add` and
+  `source remove` are operator commands and are blocked while `KAIRO_RUN_TOKEN`
+  is present.
+- Source commands are the fifth operator shell exception: `env_clear()` with
+  `PATH`, `HOME`, `LANG`, `KAIRO_HOME`, `KAIRO_SOURCE_ID`, and
+  `KAIRO_SOURCE_CURSOR`, plus `{"source_id","cursor"}` on stdin, a 30-second
+  timeout, a dedicated process group, and bounded stdout.
+
+#### Storage
+
+- SQLite schema v4 with ten regular tables plus the `memories_fts` index; the
+  new `sources` table stores source definitions, cursors, and schedule state,
+  with `idx_sources_due`.
+- Source cursors and emitted events commit atomically, so a crash cannot advance
+  past events that were not enqueued.
+
+#### Documentation
+
+- Clear distinction between `[[watchers]]` (1-to-1, owned by one agent, watches
+  output changes) and `[[sources]]` (1-to-N, global, routes NDJSON to multiple
+  agents with a persisted cursor).
+
 ## [0.2.0] - 2026-12-14
 
 Kairo becomes an organic and spontaneous autonomy partner. Any live harness can

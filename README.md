@@ -2,16 +2,16 @@
 
 Kairo is a lean autonomy kernel for AI agents, written in Rust on top of SQLite
 (WAL/FTS5). It turns any live harness session into an autonomous partner with a
-durable queue, organic rhythm, ambient watchers, persistent threads, budgets, and
-durable memory, while the harness keeps doing what it does best: calling its own
-models, tools, and CLIs.
+durable queue, organic rhythm, ambient watchers, global event sources,
+persistent threads, budgets, and durable memory, while the harness keeps doing
+what it does best: calling its own models, tools, and CLIs.
 
 Kairo is **not a harness and not a tool proxy**. It does not run the agent's
 coding session or wrap its tools. The agent runs in Claude Code, OpenCode, Codex,
 Antigravity, Maestri, tmux, or any other live terminal, and calls `pandora`,
 `gh`, `git`, or any CLI/MCP directly in that harness. Kairo only calls an
 optional model for cheap triage and memory hygiene. Everything else is queue,
-lease, rhythm, watcher, thread, budget, and memory correctness.
+lease, rhythm, watcher, source, thread, budget, and memory correctness.
 
 A Kairo agent is not tied to one job title. A `ROLE.md` can describe a Scrum
 Master, a production ops/SRE partner, a growth partner, a researcher, a support
@@ -34,7 +34,7 @@ That final step installs the conversational skill for Claude Code, Codex,
 Antigravity, OpenCode, and the universal `~/.agents/skills` directory, and
 initializes `~/.kairo/` idempotently. Set `KAIRO_SKIP_SKILL_INSTALL=1` to skip
 the skill step, override the binary destination with `KAIRO_INSTALL_DIR`, or pin
-a release with `KAIRO_VERSION=v0.2.0`.
+a release with `KAIRO_VERSION=v0.3.0`.
 
 ### Cargo from git
 
@@ -69,7 +69,7 @@ Keep the binary and the installed skills current with:
 ```bash
 kairo upgrade --check                 # report whether a newer release exists
 kairo upgrade                         # install the latest release and refresh skills
-kairo upgrade --version v0.2.0        # install a specific release
+kairo upgrade --version v0.3.0        # install a specific release
 ```
 
 `kairo upgrade` verifies the release checksum before replacing the binary and
@@ -107,16 +107,18 @@ refreshes the installed skills after a real upgrade.
 1. `kairo attach <id>` registers a live session PID, resolves the wake channel
    (`--wake-cmd`, config, or auto-detection), and returns the Partner Context
    Brief.
-2. `kairo emit`, a declarative schedule, or an ambient watcher enqueues an event.
+2. `kairo emit`, a declarative schedule, an ambient watcher, or a global event
+   source enqueues an event.
 3. The daemon triages the event and marks it ready for the agent.
 4. The live session claims it with `kairo next` or `kairo wait`.
 5. The session does the work with its own tools, updates threads and memories,
    and reports back with `kairo run finish`.
-6. The daemon keeps the queue, lease, rhythm, watcher, thread, budget, and memory
-   state durable.
+6. The daemon keeps the queue, lease, rhythm, watcher, source, thread, budget,
+   and memory state durable.
 
-The queue, leases, schedules, watchers, threads, and memories live in one SQLite
-database owned by a single daemon. Sessions never write SQLite directly.
+The queue, leases, schedules, watchers, sources, threads, and memories live in
+one SQLite database owned by a single daemon. Sessions never write SQLite
+directly.
 
 ## Features
 
@@ -129,9 +131,12 @@ database owned by a single daemon. Sessions never write SQLite directly.
 - **Organic rhythm:** `kairo agent create` uses local time by default, with
   composite durations such as `1h30m` or `2d4h`, and declarative
   `every`/`window` schedules with `active_hours` and `days`.
-- **Ambient watchers:** commands that observe the real world every few minutes
-  and wake the agent only on a real change or a non-empty result. Zero tokens
-  while idle.
+- **Ambient watchers:** per-agent commands that observe the real world every few
+  minutes and wake that agent only on a real change or a non-empty result. Zero
+  tokens while idle.
+- **Global event sources:** shared channels that poll once and route NDJSON
+  events to many agents, with a durable cursor. One source can feed several
+  partners; this is the 1-to-N companion to 1-to-1 watchers.
 - **Persistent threads:** open goals, blockers, and follow-ups survive wakes,
   sessions, and daemon restarts. The Partner Context Brief carries them into
   every turn.
@@ -145,8 +150,8 @@ database owned by a single daemon. Sessions never write SQLite directly.
 - **Live presence:** an attachment is tied to the host session PID. Closing the
   session puts the agent `offline`; attaching again restores role, threads,
   memories, watchers, schedules, and pending events.
-- **Hot reload:** agent create, delete, watch, and thread changes are picked up
-  without restarting the daemon.
+- **Hot reload:** agent create, delete, watch, source, and thread changes are
+  picked up without restarting the daemon.
 - **Durable memory:** FTS5 search, TTLs, per-entity scope, and a hygiene routine
   that consolidates duplicates without leaking entity data into global memory.
 - **Cost control:** a daily budget, wakeup-chain limits, entity cooldowns, and a
@@ -164,21 +169,22 @@ Kairo is four crates:
 
 | Crate | Responsibility |
 | --- | --- |
-| `kairo-core` | Domain types, TOML configuration, time/rhythm, schedules, watchers, IDs, errors |
-| `kairo-db` | Single-writer SQLite actor, migrations, queue, leases, memories, schedules, watchers, threads, costs |
+| `kairo-core` | Domain types, TOML configuration, time/rhythm, schedules, watchers, sources, IDs, errors |
+| `kairo-db` | Single-writer SQLite actor, migrations, queue, leases, memories, schedules, watchers, sources, threads, costs |
 | `kairo-ipc` | NDJSON protocol over a Unix domain socket |
-| `kairo-cli` | `kairo` binary: CLI, daemon, sessions, triage, hygiene, hooks, wake driver |
+| `kairo-cli` | `kairo` binary: CLI, daemon, sessions, triage, hygiene, hooks, source runner, wake driver |
 
 The `kairo` binary is the operator and agent CLI. `kairo daemon start` runs the
 long-lived daemon; every other subcommand talks to it over the Unix socket.
 
-SQLite schema v3 has nine regular tables plus the `memories_fts` index:
+SQLite schema v4 has ten regular tables plus the `memories_fts` index:
 `events`, `entity_locks`, `runs`, `memories`, `schedules`, `agent_overrides`,
-`session_attachments`, `threads`, and `watchers`. Schedules store a structured
-`spec_json` alongside the compatibility `cron_expr`.
+`session_attachments`, `threads`, `watchers`, and `sources`. Schedules store a
+structured `spec_json` alongside the compatibility `cron_expr`; sources store
+their command, interval, enabled flag, and durable cursor.
 
 See [docs/architecture.md](docs/architecture.md) for the event flow, schema, IPC
-protocol, rhythm, watcher, and lease semantics.
+protocol, rhythm, watcher, source, and lease semantics.
 
 ## Requirements
 
@@ -355,6 +361,56 @@ and `watch remove` are operator commands and are blocked while
 their own configuration or credential files, not secrets from the daemon
 environment.
 
+### Event sources: shared 1-to-N channels
+
+A watcher belongs to one agent and answers "did this output change?". A source is
+global: it polls a shared channel once and routes events to many agents by name.
+Typical uses include a team inbox, a chat bot, an issue tracker, or any script
+that can print NDJSON.
+
+```toml
+# config.toml
+[[sources]]
+id = "team-inbox"
+cmd = "team-inbox drain --format ndjson"
+every = "30s"
+enabled = true
+```
+
+The same capability is available at runtime:
+
+```bash
+kairo source add --id ci-feed --cmd "ci-feed events" --every 30s
+kairo source list
+kairo source remove ci-feed
+```
+
+The source command prints one JSON object per line:
+
+```json
+{"agent":"sre-partner","type":"message","entity":"incident:42","dedup":"inbox:42","priority":80,"payload":{"text":"Deploy failed"}}
+{"cursor":"2026-12-14T10:00:00Z"}
+```
+
+Event lines can target any configured agent; up to 100 events are accepted per
+run with a 16 KiB payload each. A cursor directive after the 100th event is
+ignored, so the cursor never skips discarded events; emit at most 100 events per
+run or a `{"cursor": ...}` line after each batch. The optional cursor is at most
+4 KiB and is committed to SQLite in the same transaction as the events. A
+non-zero exit discards the run and does not advance the cursor. If stdout exceeds
+256 KiB, it is truncated and the whole run is discarded as a failure: zero events
+are emitted and the cursor is preserved. Unknown agents are ignored with a
+warning.
+
+Source commands run through a controlled operator shell with `env_clear()` and
+receive `PATH`, `HOME`, `LANG`, `KAIRO_HOME`, `KAIRO_SOURCE_ID`,
+`KAIRO_SOURCE_CURSOR`, plus `{"source_id","cursor"}` on stdin. They have a
+30-second timeout, their own process group, and a 256 KiB stdout cap.
+
+Sources declared in `config.toml` use `cfg:<id>` IDs; `kairo source remove`
+refuses those, and `source add`/`source remove` are blocked while
+`KAIRO_RUN_TOKEN` is present.
+
 ### Threads: working state that survives
 
 Threads are the partner's open loop:
@@ -403,8 +459,8 @@ without accumulating stale events.
 
 Configuration lives in the Kairo home:
 
-- `config.toml` for daemon behavior and the optional model used by triage and
-  memory hygiene.
+- `config.toml` for daemon behavior, the optional model used by triage and
+  memory hygiene, and global `[[sources]]`.
 - `agents/<id>/agent.toml` for identity, timezone, session delivery, budgets,
   triage, schedules, watchers, and hooks.
 - `agents/<id>/ROLE.md` for the partner's role text, injected as `# Role` and
@@ -444,9 +500,9 @@ in SQLite.
 
 ## Security model
 
-Kairo is deliberately small. Its job is queue, lease, rhythm, watcher, thread,
-budget, and memory correctness for a live session; it does not try to be the
-harness.
+Kairo is deliberately small. Its job is queue, lease, rhythm, watcher, source,
+thread, budget, and memory correctness for a live session; it does not try to be
+the harness.
 
 - **No harness sandbox.** Kairo does not confine the agent's filesystem,
   network, or tools. Tool permissions and credentials belong to the harness and
@@ -465,10 +521,13 @@ harness.
 - **Workspace containment.** A workspace cannot contain `..`, be the Kairo home
   or an ancestor of it, or overlap `<home>/sessions` or `<home>/agents`.
 - **Operator shell commands.** `session.wake_cmd`, hook shell targets,
-  `triage.prefilter_cmd`, and watcher commands are the only `/bin/sh -c`
-  exceptions. They run with a cleared environment, their own process groups, and
-  a 15-second cap; watcher stdout is capped at 16 KiB, and event data is never
-  interpolated into the command.
+  `triage.prefilter_cmd`, watcher commands, and source commands are the only
+  `/bin/sh -c` exceptions. They run with a cleared environment, their own process
+  groups, and a short timeout; watcher stdout is capped at 16 KiB and source
+  stdout at 256 KiB, and event data is never interpolated into the command.
+- **Source operator boundary.** `source add` and `source remove` are blocked
+  while `KAIRO_RUN_TOKEN` is present; `source list` is read-only. Source output is
+  untrusted NDJSON and becomes event payload data.
 - **Wake driver.** The built-in `kairo wake-driver` runs without a shell, using
   direct argv and a cleared environment.
 - **Proactive schedule protection.** Agent IPC cannot cancel `cfg:*` schedules.
@@ -490,6 +549,8 @@ Read the full threat model and honest limits in
   (`triage`, `execute`, `hygiene`) and prints a `TOTAL` row.
 - `kairo thread list` and `kairo watch list` show persistent working state and
   ambient observation.
+- `kairo source list` shows global event sources, their cursor state, and the
+  next check.
 - Memory hygiene records a `hygiene` run and fires `on_digest_ready`.
 
 ## Deployment

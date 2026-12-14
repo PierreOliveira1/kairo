@@ -8,10 +8,10 @@ talks to it over a Unix domain socket.
 
 | Crate | Responsibility |
 | --- | --- |
-| `kairo-core` | Domain types, TOML configuration and validation, time/rhythm, schedules, watchers, threads, IDs, errors |
-| `kairo-db` | SQLite schema and migrations, single-writer actor, event queue, entity locks, leases, memories/FTS5, schedules, watchers, threads, cost report |
+| `kairo-core` | Domain types, TOML configuration and validation, time/rhythm, schedules, watchers, sources, threads, IDs, errors |
+| `kairo-db` | SQLite schema and migrations, single-writer actor, event queue, entity locks, leases, memories/FTS5, schedules, watchers, sources, threads, cost report |
 | `kairo-ipc` | NDJSON protocol types, Unix domain socket client/server, token-authenticated requests |
-| `kairo-cli` | `kairo` binary, daemon loop, session handling, watcher loop, wake driver, triage, memory hygiene, hooks, CLI output |
+| `kairo-cli` | `kairo` binary, daemon loop, session handling, watcher loop, source loop, wake driver, triage, memory hygiene, hooks, CLI output |
 
 Kairo is a kernel and partner runtime, not a harness. It does not run the agent's
 coding session or proxy tool calls; it only calls an optional model for triage
@@ -108,10 +108,12 @@ is an always-on agent without a live attachment.
 ### Hot reload
 
 `kairo agent create`, `kairo agent delete`, `kairo agent role`, `kairo watch add`,
-and `kairo watch remove` send `ReloadAgents`. The daemon reloads
-`agents/*/agent.toml` into the shared agent map and resyncs `[[schedules]]` and
-`[[watchers]]` without restarting. Deleting an agent removes its attachment and
-disables its orphan `cfg:*` schedules and config watchers.
+`kairo watch remove`, `kairo source add`, and `kairo source remove` send
+`ReloadAgents`. The daemon reloads `agents/*/agent.toml` and `config.toml` into
+the shared configuration, then resyncs `[[schedules]]`, `[[watchers]]`, and
+`[[sources]]` without restarting. Deleting an agent removes its attachment and
+disables its orphan `cfg:*` schedules and config watchers; removed sources are
+disabled by the same sync.
 
 ### Push wake and the wake driver
 
@@ -158,6 +160,44 @@ model. Watchers run through a controlled operator shell with `env_clear()`, a
 15-second timeout, and their own process group. `watch add` and `watch remove`
 are operator commands; `watch list` is read-only.
 
+### Event sources (1-to-N)
+
+Sources are global channels, declared in `config.toml` or added by the operator
+at runtime, not under an agent. One source polls a shared inbox, bot, issue
+tracker, or script and routes each event to a named agent. It is the 1-to-N
+companion to a watcher: a watcher belongs to one agent and reports output
+changes, while a source is shared and carries its own cursor.
+
+Each source row stores `id`, `cmd`, `every`, `enabled`, the cursor, and the next
+check. The daemon executes due sources asynchronously and reads NDJSON from
+stdout:
+
+```json
+{"agent":"sre-partner","type":"message","entity":"incident:42","dedup":"inbox:42","priority":80,"payload":{"text":"Deploy failed"}}
+{"cursor":"2026-12-14T10:00:00Z"}
+```
+
+- Up to 100 event lines are accepted per run; each payload is at most 16 KiB.
+- A cursor directive after the 100th event is ignored so the cursor never skips
+  discarded events; emit at most 100 events per run or a `{"cursor": ...}` line
+  after each batch.
+- The optional cursor directive is at most 4 KiB.
+- Events and the cursor advance in the same SQLite transaction, so a crash never
+  moves the cursor past events that were not enqueued.
+- A non-zero exit discards events and leaves the cursor unchanged.
+- If stdout exceeds 256 KiB, it is truncated and the whole run is discarded as a
+  failure: zero events are emitted and the cursor is preserved.
+- An event for an unknown agent is ignored with a warning.
+- Execution has a 30-second timeout and its own process group.
+- The command receives `PATH`, `HOME`, `LANG`, `KAIRO_HOME`, `KAIRO_SOURCE_ID`,
+  and `KAIRO_SOURCE_CURSOR`, plus `{"source_id","cursor"}` on stdin.
+- `kairo source list` reads source state over IPC inside a run. `source add` and
+  `source remove` are operator commands.
+
+`[[sources]]` entries are synced as `cfg:<id>` and removed sources are disabled
+on hot reload. `kairo source remove` refuses `cfg:*` IDs; the operator edits
+`config.toml` instead.
+
 ### Triage gating
 
 The daemon triages pending events with `triaged = 0` before they become
@@ -181,7 +221,7 @@ be claimed without a model pass.
 ## Event flow
 
 ```
-kairo emit / schedule due / watcher trigger
+kairo emit / schedule due / watcher trigger / source NDJSON
    |
    v
 events(status=pending, triaged=0)
@@ -212,7 +252,7 @@ The database is opened with `journal_mode=WAL`, `synchronous=NORMAL`,
 dedicated thread owns the write connection and receives commands over a bounded
 `mpsc` channel. Every mutation is serialized through that actor.
 
-Schema v3 has nine regular tables plus one FTS5 index:
+Schema v4 has ten regular tables plus one FTS5 index:
 
 | Table | Purpose |
 | --- | --- |
@@ -224,8 +264,12 @@ Schema v3 has nine regular tables plus one FTS5 index:
 | `agent_overrides` | Persisted mode overrides per agent |
 | `session_attachments` | Live presence: agent id, host session PID, wake command, attach and last-seen timestamps |
 | `threads` | Persistent working state: title, status, priority, entity, next step, notes |
-| `watchers` | Ambient commands: interval, mode, event type, active hours, last hash/excerpt, next check |
+| `watchers` | Ambient per-agent commands: interval, mode, event type, active hours, last hash/excerpt, next check |
+| `sources` | Global multi-agent event sources: command, interval, enabled flag, cursor, next check |
 | `memories_fts` (virtual) | FTS5 index over memory content/entity/kind, kept in sync by triggers |
+
+`sources` has `idx_sources_due` for due checks. Sources are global rows keyed by
+their own ID; `cfg:<id>` is used for declarative entries from `config.toml`.
 
 `memories_fts` is an external-content FTS5 table; insert, update, and delete
 triggers keep it aligned with `memories`. The schema includes
@@ -274,9 +318,9 @@ priority DESC)`, so claims select ready events without scanning the queue.
 
 Requests: `Ping`, `ClaimWork`, `RunHeartbeat`, `RunFinish`, `MemQuery`,
 `MemPut`, `ScheduleAdd`, `ScheduleCancel`, `ScheduleList`, `ThreadAdd`,
-`ThreadUpdate`, `ThreadClose`, `ThreadList`, `WatchList`, `AttachSession`,
-`DetachSession`, `ReloadAgents`, and `Shutdown`. Responses are tagged by
-`status` (`ok` or `err`).
+`ThreadUpdate`, `ThreadClose`, `ThreadList`, `WatchList`, `SourceList`,
+`AttachSession`, `DetachSession`, `ReloadAgents`, and `Shutdown`. Responses are
+tagged by `status` (`ok` or `err`).
 
 Agent requests carry a run token: the session token from
 `<home>/sessions/<agent_id>.token`, or an explicit `KAIRO_RUN_TOKEN`. The daemon
@@ -328,6 +372,22 @@ its `next_check_at`, runs `cmd` with the operator shell restrictions, and stores
 `last_hash`, `last_excerpt`, and `last_checked_at`. A trigger creates an event
 with the configured `event_type` and payload, which enters normal triage. While
 an agent is offline, watcher checks advance without enqueueing events.
+
+### Source loop
+
+The daemon checks due sources on the same cadence. A source run receives the
+current cursor through `KAIRO_SOURCE_CURSOR` and stdin, executes `cmd` with the
+source shell restrictions, and parses stdout as NDJSON. Each event line is
+validated against the configured agents; unknown agents are ignored with a
+warning. Events and an optional cursor directive commit in one transaction. A
+non-zero exit produces no events and no cursor change. A cursor directive after
+the 100th event is ignored so the cursor never skips discarded events; a source
+must emit at most 100 events or a `{"cursor": ...}` line after each batch. If
+stdout exceeds 256 KiB, it is truncated and the whole run is discarded as a
+failure, with zero events emitted and the cursor preserved. At most 100 events,
+16 KiB per payload, and a 4 KiB cursor are accepted per run. Sources are resynced
+on `ReloadAgents`, and `kairo source list` reads their state through the
+`SourceList` IPC request.
 
 ## Threads
 

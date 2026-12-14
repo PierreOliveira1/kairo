@@ -4,7 +4,7 @@ Kairo reads two TOML sources from the Kairo home:
 
 ```
 <KAIRO_HOME>/
-├── config.toml              # daemon behavior and optional model access
+├── config.toml              # daemon behavior, optional model access, global sources
 ├── agents/
 │   └── <agent-id>/
 │       ├── agent.toml       # identity, timezone, session, budget, triage, schedules, watchers, hooks
@@ -13,7 +13,7 @@ Kairo reads two TOML sources from the Kairo home:
 ├── workspaces/
 ├── sessions/
 │   └── <agent-id>.token     # 0600, written by kairo next/wait
-├── kairo.db                 # schema v3
+├── kairo.db                 # schema v4
 └── daemon.sock
 ```
 
@@ -71,6 +71,78 @@ Kairo never stores the key in `config.toml` or in SQLite. The daemon resolves
 `api_key_env` from its own environment at request time. When `[llm]` is absent,
 model-based triage and memory hygiene are unavailable; the deterministic
 prefilter and circuit breakers still run.
+
+### `[[sources]]`
+
+Sources are global, multi-agent channels managed by the daemon. One source polls
+a shared inbox, bot, issue tracker, or script and routes each NDJSON event to a
+named agent. This is different from `[[watchers]]`: a watcher belongs to one
+agent and detects output changes, while a source is shared and keeps its own
+cursor.
+
+```toml
+[[sources]]
+id = "team-inbox"
+cmd = "team-inbox drain --format ndjson"
+every = "30s"
+enabled = true
+```
+
+| Key | Required | Default | Rules |
+| --- | --- | --- | --- |
+| `id` | yes | — | 1–64 characters of `A-Z`, `a-z`, `0-9`, `_`, `-` |
+| `cmd` | yes | — | Non-empty operator command |
+| `every` | yes | — | Simple duration such as `30s`, `5m`, or `1h`; minimum `5s` |
+| `enabled` | no | `true` | Whether the daemon checks it |
+
+Sources declared here are synced with deterministic `cfg:<id>` IDs and resynced
+on `ReloadAgents`. Removing an entry disables its `cfg:*` row; `kairo source
+remove` refuses `cfg:*` IDs. Sources created with `kairo source add` use their
+own IDs and remain until removed.
+
+Edits to `config.toml` take effect after a daemon restart or a hot reload
+triggered by any reload command, such as `kairo source add`,
+`kairo source remove`, `kairo agent create`, `kairo agent role`,
+`kairo agent delete`, `kairo watch add`, or `kairo watch remove`.
+
+#### Source protocol
+
+The command runs through a controlled operator shell with `env_clear()` and
+receives `PATH`, `HOME`, `LANG`, `KAIRO_HOME`, `KAIRO_SOURCE_ID`, and
+`KAIRO_SOURCE_CURSOR`. Stdin is a JSON object:
+
+```json
+{"source_id":"team-inbox","cursor":"2026-12-14T09:00:00Z"}
+```
+
+Stdout is NDJSON. Each event line may target any configured agent:
+
+```json
+{"agent":"sre-partner","type":"message","entity":"incident:42","dedup":"inbox:42","priority":80,"payload":{"text":"Deploy failed"}}
+```
+
+An optional cursor directive advances the source cursor:
+
+```json
+{"cursor":"2026-12-14T10:00:00Z"}
+```
+
+Rules:
+
+- Up to 100 event lines per run; each payload is at most 16 KiB.
+- A cursor directive after the 100th event is ignored so the cursor never skips
+  discarded events; emit at most 100 events per run or a `{"cursor": ...}` line
+  after each batch.
+- The cursor directive is at most 4 KiB.
+- Events and the cursor commit in the same SQLite transaction.
+- A non-zero exit produces no events and does not advance the cursor.
+- If stdout exceeds 256 KiB, it is truncated and the whole run is discarded as a
+  failure: zero events are emitted and the cursor is preserved.
+- An event for an unknown agent is ignored with a warning.
+- The command has a 30-second timeout, its own process group, and a 256 KiB
+  stdout cap.
+- `source add` and `source remove` are operator commands and are blocked while
+  `KAIRO_RUN_TOKEN` is present; `source list` is read-only.
 
 ## `agent.toml`
 
@@ -342,5 +414,7 @@ evaluated in UTC for backward compatibility; `every`, `window`, `--at`, and
   invalid payload.
 - Watcher errors: an invalid or duplicate `id`, an empty `cmd`, an invalid
   duration or active-hours window, or an empty `event_type`.
+- Source errors: an invalid or duplicate `id`, an empty `cmd`, an `every` below
+  `5s`, or an invalid duration.
 - `load_all_agents` reads directories in sorted order and ignores directories
   without `agent.toml`.

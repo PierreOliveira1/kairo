@@ -40,10 +40,12 @@ the following commands fail with the admin-gate error and exit code 1:
 - `detach`
 - `watch add`
 - `watch remove`
+- `source add`
+- `source remove`
 
 `kairo next` and `kairo wait` are also rejected while the variable is set: a run
 cannot start a second session. Use the run you already own. `watch list`,
-`thread list`, and `runs tail` are read-only and stay available.
+`source list`, `thread list`, and `runs tail` are read-only and stay available.
 
 ## Commands
 
@@ -396,6 +398,38 @@ Operator command; blocked while `KAIRO_RUN_TOKEN` is present.
 
 `kairo watch list [--agent <ID>]` lists watchers with ID, agent, interval, mode,
 next check, and last result. Read-only.
+
+### `kairo source add`
+
+```
+kairo source add [--id <ID>] --cmd "<COMMAND>" --every <DUR>
+```
+
+Adds a global multi-agent event source and hot-reloads the daemon. `--every`
+requires at least `5s`. Sources are shared: each NDJSON line on stdout names the
+target `agent`, so one source can route events to several partners.
+
+The command runs through the operator shell with `env_clear()`, a 30-second
+timeout, its own process group, and bounded 256 KiB stdout. It receives
+`KAIRO_SOURCE_ID` and `KAIRO_SOURCE_CURSOR`, plus
+`{"source_id","cursor"}` on stdin. Up to 100 event lines per run are accepted,
+with a 16 KiB payload each and an optional 4 KiB cursor; events and cursor commit
+atomically. A cursor directive after the 100th event line is ignored, and a run
+whose stdout exceeds 256 KiB is discarded with zero events and the cursor
+unchanged. Operator command; blocked while `KAIRO_RUN_TOKEN` is present.
+
+### `kairo source remove`
+
+`kairo source remove <ID>` removes a source and hot-reloads the daemon. IDs
+starting with `cfg:` are configuration-managed and are refused; edit
+`config.toml` instead. Operator command; blocked while `KAIRO_RUN_TOKEN` is
+present.
+
+### `kairo source list`
+
+`kairo source list [--all]` shows `ID`, `ENABLED`, `EVERY`, `CURSOR`, `CMD`.
+Without `--all`, disabled entries are hidden.
+Read-only; inside a run it is served by the `SourceList` IPC request.
 
 ### `kairo thread add`
 

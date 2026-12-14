@@ -1,33 +1,36 @@
 # Security model
 
-Kairo treats event payloads, model output, and agent output as untrusted. The
-operator's configuration is trusted. This document describes what Kairo protects
-and, just as importantly, what it does not.
+Kairo treats event payloads, source NDJSON, model output, and agent output as
+untrusted. The operator's configuration is trusted. This document describes what
+Kairo protects and, just as importantly, what it does not.
 
 ## Threat model
 
 Assets:
 
 - the SQLite database (`kairo.db`) with events, leases, runs, memories,
-  schedules, watchers, threads, agent overrides, and session attachments;
+  schedules, watchers, sources, threads, agent overrides, and session
+  attachments;
 - session tokens in `<home>/sessions/`;
 - the integrity of the event queue and the correctness of budgets and
   circuit breakers;
-- the operator shell commands configured in `agent.toml`, including watcher
-  commands.
+- the operator shell commands configured in `agent.toml` and `config.toml`,
+  including watcher and source commands.
 
 Adversaries and untrusted inputs:
 
 - a malicious or compromised event payload;
 - prompt injection in an event or in memories;
 - a model that returns an unexpected triage decision or summary;
-- an agent that tries to cancel operator-configured schedules or watchers;
+- an agent that tries to cancel operator-configured schedules, watchers, or
+  sources;
 - a caller attempting to reach the daemon IPC without a valid run token.
 
 Trusted:
 
 - `config.toml` and `agent.toml`, including `session.wake_cmd`, hook shell
-  targets, `triage.prefilter_cmd`, and watcher commands written by the operator;
+  targets, `triage.prefilter_cmd`, watcher commands, and source commands written
+  by the operator;
 - `ROLE.md` files and the installed conversational skill;
 - the Kairo binary and the OS.
 
@@ -54,10 +57,15 @@ budgets, and memories; it does not take over the harness.
 - **Workspace containment.** A workspace cannot contain `..`, be the Kairo home
   or an ancestor of it, or overlap `<home>/sessions` or `<home>/agents`.
 - **Operator shell safety.** The only `/bin/sh -c` exceptions are
-  `session.wake_cmd`, hook shell targets, `triage.prefilter_cmd`, and watcher
-  commands. They run with a cleared environment and their own process group,
-  watcher stdout is capped at 16 KiB, and untrusted event data is never
-  interpolated into the command.
+  `session.wake_cmd`, hook shell targets, `triage.prefilter_cmd`, watcher
+  commands, and source commands. They run with a cleared environment and their
+  own process group, watcher stdout is capped at 16 KiB, source stdout at
+  256 KiB, and untrusted event data is never interpolated into the command.
+- **Source boundary.** Sources are global operator configuration. Their NDJSON
+  output is untrusted event data; unknown agents are ignored, events and cursor
+  commit atomically, and failed runs do not advance the cursor. `source add` and
+  `source remove` are blocked while `KAIRO_RUN_TOKEN` is present; `source list`
+  is read-only.
 - **Wake driver.** The built-in `kairo wake-driver` runs direct argv without a
   shell and with a cleared environment.
 - **Watcher operator boundary.** `watch add` and `watch remove` are blocked while
@@ -158,9 +166,9 @@ reach anything its own user can reach.
 
 ## Operator shell commands
 
-`session.wake_cmd`, hook shell targets, `triage.prefilter_cmd`, and watcher
-commands are the only places where Kairo invokes `/bin/sh -c`. They are operator
-configuration in `agent.toml`, never agent output.
+`session.wake_cmd`, hook shell targets, `triage.prefilter_cmd`, watcher commands,
+and source commands are the only places where Kairo invokes `/bin/sh -c`. They
+are operator configuration in `agent.toml` or `config.toml`, never agent output.
 
 - All shell paths run with `env_clear()` and in their own process group created
   with `setsid`; on timeout or completion the group is killed with `killpg`.
@@ -171,6 +179,10 @@ configuration in `agent.toml`, never agent output.
 - Watchers receive no event payload, run every configured interval, have a
   15-second timeout, and their stdout is capped at 16 KiB before hashing or
   emitting an event.
+- Sources receive `PATH`, `HOME`, `LANG`, `KAIRO_HOME`, `KAIRO_SOURCE_ID`, and
+  `KAIRO_SOURCE_CURSOR`, plus `{"source_id","cursor"}` on stdin. They have a
+  30-second timeout, their own process group, and a bounded 256 KiB stdout
+  stream. Their NDJSON output is data, never shell input.
 - `wake_cmd` receives only `{{agent_id}}` as a substituted value. Event
   metadata arrives through `KAIRO_AGENT_ID`, `KAIRO_EVENT_ID`,
   `KAIRO_EVENT_TYPE`, `KAIRO_ENTITY_ID`, `KAIRO_PENDING_COUNT`, `KAIRO_HOME`,
@@ -181,14 +193,22 @@ configuration in `agent.toml`, never agent output.
 - The built-in `kairo wake-driver` uses direct argv, not a shell, and runs with a
   cleared environment.
 
-## Schedules, watchers, and circuit breakers
+## Schedules, watchers, sources, and circuit breakers
 
-Declarative `[[schedules]]` and `[[watchers]]` entries are operator
-configuration. The daemon creates schedules with deterministic `cfg:*` IDs and
-rejects `kairo schedule cancel` for those IDs with `forbidden`. An agent can
-still choose how to act on the resulting event, but it cannot silence the pulse
-or remove the watcher itself. `watch add` and `watch remove` require the operator
-and are blocked while `KAIRO_RUN_TOKEN` is present.
+Declarative `[[schedules]]`, `[[watchers]]`, and `[[sources]]` entries are
+operator configuration. The daemon creates schedules with deterministic `cfg:*`
+IDs and rejects `kairo schedule cancel` for those IDs with `forbidden`. An agent
+can still choose how to act on the resulting event, but it cannot silence the
+pulse or remove the watcher itself. `watch add`, `watch remove`, `source add`,
+and `source remove` require the operator and are blocked while
+`KAIRO_RUN_TOKEN` is present.
+
+Sources are global and route NDJSON to any configured agent. Events and the
+optional cursor commit in one transaction; a failed source run does not advance
+the cursor. Unknown agents are ignored with a warning, and output is bounded to
+256 KiB. A cursor directive after the 100th event line is ignored, and a run
+whose stdout exceeds 256 KiB is discarded with zero events and the cursor
+unchanged.
 
 Schedule rhythm supports `cron`, `every`, and `window` in the agent timezone
 (`local`, `UTC`, or a fixed offset). Watchers support `on_change` and `non_empty`
@@ -238,12 +258,13 @@ global memory.
   GitHub account or release can replace both the asset and `checksums.txt`.
 - The admin gate is defense in depth, not an absolute boundary: a same-UID
   process can unset `KAIRO_RUN_TOKEN` or invoke the binary directly.
-- Operator shell commands (`wake_cmd`, hooks, prefilter, watchers) are trusted
-  code. A malicious `agent.toml` or `kairo watch add` is equivalent to arbitrary
-  code execution as the daemon user.
+- Operator shell commands (`wake_cmd`, hooks, prefilter, watchers, sources) are
+  trusted code. A malicious `agent.toml`, `config.toml`, or CLI source/watcher
+  command is equivalent to arbitrary code execution as the daemon user.
 - Schedule and watcher times use the agent timezone (`local`, `UTC`, or a fixed
   offset); budgets and cooldowns use the process wall clock.
-- Threads, watchers, schedules, and attachments are durable SQLite state. Back
-  up the database to preserve them.
+- Threads, watchers, sources, schedules, and attachments are durable SQLite
+  state. Back up the database to preserve them. Source cursors are only as safe
+  as the source command that produces them.
 - Windows is not supported; the IPC transport and process-group handling are
   Unix-specific.

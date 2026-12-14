@@ -420,8 +420,6 @@ async fn failed_sources_preserve_cursor_and_unknown_agents_are_ignored() {
          printf '%s\\n' '{\"agent\":\"missing\",\"type\":\"ignored\"}' \
          '{\"agent\":\"agent-a\",\"type\":\"valid\",\"dedup\":\"valid-1\",\"payload\":{\"ok\":true}}'\n",
     );
-    let daemon = start_daemon(&paths).await;
-
     assert_success(
         run_kairo(
             paths.home(),
@@ -457,6 +455,8 @@ async fn failed_sources_preserve_cursor_and_unknown_agents_are_ignored() {
             [],
         )
         .expect("seed failing cursor");
+    drop(connection);
+    let daemon = start_daemon(&paths).await;
 
     let claimed = assert_success(
         run_kairo(

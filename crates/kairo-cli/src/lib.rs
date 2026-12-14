@@ -45,6 +45,7 @@ use crate::cli::{
     WakeDriverCommand, WatchCommand,
 };
 use crate::install::InstallClient;
+use crate::session::WakeMode;
 
 pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     let Cli {
@@ -198,6 +199,11 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         }
         Command::WakeDriver { action } => {
             handle_wake_driver_command(action).await?;
+        }
+        Command::Inbox { agent, json } => {
+            let token = resolve_run_token(&paths, run_token, agent.as_deref())?;
+            let client = IpcClient::new(socket_path);
+            handle_inbox_command(&client, token, json).await?;
         }
         Command::Run { action, agent } => {
             let explicit_run_token = run_token.is_some();
@@ -1184,22 +1190,47 @@ async fn handle_wake_driver_command(action: WakeDriverCommand) -> anyhow::Result
             agent,
             event_type,
             reason,
+            mode,
         } => {
             let event_type = driver_event_type(event_type);
             let reason = driver_reason(reason);
-            wake::run_opencode_wake(&session, &agent, event_type.as_deref(), reason.as_deref())
-                .await
+            let mode = parse_wake_mode(&mode)?;
+            wake::run_opencode_wake(
+                &session,
+                &agent,
+                event_type.as_deref(),
+                reason.as_deref(),
+                mode,
+            )
+            .await
         }
         WakeDriverCommand::Tmux {
             pane,
             agent,
             event_type,
             reason,
+            mode,
         } => {
             let event_type = driver_event_type(event_type);
             let reason = driver_reason(reason);
-            wake::run_tmux_wake(&pane, &agent, event_type.as_deref(), reason.as_deref()).await
+            let mode = parse_wake_mode(&mode)?;
+            wake::run_tmux_wake(
+                &pane,
+                &agent,
+                event_type.as_deref(),
+                reason.as_deref(),
+                mode,
+            )
+            .await
         }
+    }
+}
+
+fn parse_wake_mode(raw: &str) -> anyhow::Result<WakeMode> {
+    match raw {
+        "wake" => Ok(WakeMode::Wake),
+        "steer" => Ok(WakeMode::Steer),
+        _ => bail!("invalid wake mode"),
     }
 }
 
@@ -1213,6 +1244,24 @@ fn driver_reason(reason: Option<String>) -> Option<String> {
     reason
         .or_else(|| env::var("KAIRO_EVENT_REASON").ok())
         .filter(|value| !value.trim().is_empty())
+}
+
+async fn handle_inbox_command(
+    client: &IpcClient,
+    run_token: String,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    let data = ipc_request(client, IpcRequest::DrainInbox { run_token }).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&data)?);
+    } else {
+        let text = data
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("NO_EVENTS\n");
+        print!("{text}");
+    }
+    Ok(())
 }
 
 async fn handle_run_command(
@@ -1782,6 +1831,9 @@ mod tests {
         assert!(!is_admin_command(&parse(&["watch", "list"]).command));
         assert!(!is_admin_command(&parse(&["thread", "list"]).command));
         assert!(!is_admin_command(&parse(&["source", "list"]).command));
+        assert!(!is_admin_command(
+            &parse(&["inbox", "--agent", "example"]).command
+        ));
     }
 
     #[test]

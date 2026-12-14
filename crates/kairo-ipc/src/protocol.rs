@@ -94,6 +94,9 @@ pub enum IpcRequest {
         status: Option<ThreadStatus>,
         limit: usize,
     },
+    DrainInbox {
+        run_token: String,
+    },
     WatchList {
         run_token: String,
         only_enabled: bool,
@@ -195,6 +198,15 @@ mod tests {
         assert!(json.contains(r#""op":"thread_list""#));
         assert!(json.contains(r#""status":"open""#));
         assert!(json.contains(r#""limit":20"#));
+    }
+
+    #[test]
+    fn drain_inbox_request_serializes_as_snake_case() {
+        let request = IpcRequest::DrainInbox {
+            run_token: "rt_x".to_string(),
+        };
+        let json = serde_json::to_string(&request).expect("serialize drain_inbox");
+        assert_eq!(json, r#"{"op":"drain_inbox","run_token":"rt_x"}"#);
     }
 
     #[test]

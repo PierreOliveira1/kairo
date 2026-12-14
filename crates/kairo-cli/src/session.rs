@@ -16,6 +16,21 @@ use crate::process::{configure_process_group, wait_child_killing_group, KillProc
 
 pub const WAKE_TIMEOUT_SECS: u64 = 15;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeMode {
+    Wake,
+    Steer,
+}
+
+impl WakeMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Wake => "wake",
+            Self::Steer => "steer",
+        }
+    }
+}
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn save_session_token(paths: &KairoPaths, agent_id: &str, token: &str) -> anyhow::Result<()> {
@@ -113,6 +128,25 @@ pub async fn dispatch_wake_cmd(
     pending_count: u64,
     paths: &KairoPaths,
 ) {
+    dispatch_wake_cmd_with_mode(
+        wake_cmd,
+        agent_id,
+        event,
+        pending_count,
+        paths,
+        WakeMode::Wake,
+    )
+    .await;
+}
+
+pub async fn dispatch_wake_cmd_with_mode(
+    wake_cmd: &str,
+    agent_id: &str,
+    event: &EventRecord,
+    pending_count: u64,
+    paths: &KairoPaths,
+    mode: WakeMode,
+) {
     if !is_valid_agent_id(agent_id) {
         tracing::warn!(agent_id, "wake command skipped for invalid agent id");
         return;
@@ -121,6 +155,7 @@ pub async fn dispatch_wake_cmd(
     let command_line = wake_cmd.replace("{{agent_id}}", agent_id);
     let body = match serde_json::to_vec(&json!({
         "event": "wake",
+        "mode": mode.as_str(),
         "agent_id": agent_id,
         "event_id": event.id,
         "event_type": event.event_type,
@@ -152,6 +187,7 @@ pub async fn dispatch_wake_cmd(
 
     command
         .env("KAIRO_AGENT_ID", agent_id)
+        .env("KAIRO_WAKE_MODE", mode.as_str())
         .env("KAIRO_EVENT_ID", &event.id)
         .env("KAIRO_EVENT_TYPE", &event.event_type)
         .env("KAIRO_ENTITY_ID", event.entity_id.as_deref().unwrap_or(""))
@@ -348,6 +384,26 @@ mod tests {
         assert!(captured.contains("agent-a"));
         assert!(captured.contains("\"event\":\"wake\""));
         assert!(captured.contains("\"pending_count\":3"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn steer_wake_cmd_receives_mode_through_env_and_stdin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = KairoPaths::from_home(dir.path().join("home"));
+        let output = dir.path().join("steer.json");
+        let wake_cmd = format!(
+            "printf '%s' \"$KAIRO_WAKE_MODE\" > '{}'; cat >> '{}'",
+            output.display(),
+            output.display()
+        );
+
+        dispatch_wake_cmd_with_mode(&wake_cmd, "agent-a", &event(), 1, &paths, WakeMode::Steer)
+            .await;
+
+        let captured = fs::read_to_string(&output).expect("read steer output");
+        assert!(captured.starts_with("steer"));
+        assert!(captured.contains("\"mode\":\"steer\""));
     }
 
     #[cfg(unix)]

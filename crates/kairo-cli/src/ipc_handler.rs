@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use kairo_core::{
     load_global_config, next_cron_epoch_ms, next_spec_epoch_ms, now_epoch_ms, utc_start_of_day_ms,
     AgentConfig, AgentMode, EventStatus, KairoPaths, RunCompletion, RunStatus, ScheduleSpec,
-    ThreadStatus,
+    ThreadStatus, DEFAULT_COALESCE_MAX_EVENTS,
 };
 use kairo_db::{
     ClaimedEvent, DbError, DbHandle, NewMemory, NewSchedule, NewThread, SessionAttachment,
@@ -121,6 +121,40 @@ impl ActiveRunRegistry {
             })
             .map(|(token, state)| (token.clone(), state.clone()))
             .collect()
+    }
+
+    pub fn active_run_id_for_agent(&self, agent_id: &str, now_ms: i64) -> Option<String> {
+        let mut expired_tokens = Vec::new();
+        let active = {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.retain(|token, state| {
+                if state.leased_until <= now_ms {
+                    expired_tokens.push(token.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            guard
+                .values()
+                .find(|state| state.agent_id == agent_id && state.leased_until > now_ms)
+                .map(|state| state.run_id.clone())
+        };
+
+        if !expired_tokens.is_empty() {
+            let mut cache = self
+                .expired
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for token in expired_tokens {
+                cache.insert(token);
+            }
+        }
+
+        active
     }
 
     pub fn has_active_session_for_agent(&self, agent_id: &str, now_ms: i64) -> bool {
@@ -612,6 +646,51 @@ impl HandlerContext {
                     Err(error) => db_error(error),
                 }
             }
+            IpcRequest::DrainInbox { run_token } => {
+                let state = match authorize_run(self, &run_token).await {
+                    Ok(state) => state,
+                    Err(response) => return response,
+                };
+                let max_events = self
+                    .agents
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&state.agent_id)
+                    .map(|agent| agent.session.coalesce_max_events)
+                    .unwrap_or(DEFAULT_COALESCE_MAX_EVENTS);
+
+                match self
+                    .db
+                    .drain_inbox_events(
+                        state.agent_id,
+                        state.run_id,
+                        state.entity_id,
+                        max_events,
+                        now_epoch_ms(),
+                    )
+                    .await
+                {
+                    Ok(events) => {
+                        let count = events.len();
+                        let text = prompt::format_inbox_events(&events);
+                        let mut sanitized = events;
+                        for event in &mut sanitized {
+                            event.payload_json =
+                                prompt::escape_untrusted_delimiters(&event.payload_json);
+                            event.event_type = prompt::sanitize_inline(&event.event_type);
+                            if let Some(entity_id) = event.entity_id.as_deref() {
+                                event.entity_id = Some(prompt::sanitize_inline(entity_id));
+                            }
+                        }
+                        IpcResponse::ok(json!({
+                            "count": count,
+                            "events": sanitized,
+                            "text": text,
+                        }))
+                    }
+                    Err(error) => db_error(error),
+                }
+            }
             IpcRequest::ClaimWork {
                 agent_id,
                 wait_secs,
@@ -762,6 +841,7 @@ impl HandlerContext {
                     lease_ms,
                     require_triaged,
                     "session".to_string(),
+                    agent.session.coalesce_max_events,
                 )
                 .await
             {
@@ -839,11 +919,18 @@ impl HandlerContext {
                         &self.paths,
                         &agent,
                         &claimed.event,
+                        &claimed.coalesced,
                         &memories,
                         &open_threads,
                         &active_watchers,
                         &active_schedules,
                     );
+                    let coalesced_ids = claimed
+                        .coalesced
+                        .iter()
+                        .map(|event| event.id.clone())
+                        .collect::<Vec<_>>();
+                    let coalesced_count = claimed.coalesced.len();
                     let run_token = kairo_core::new_run_token();
                     self.registry.register(
                         run_token.clone(),
@@ -878,6 +965,8 @@ impl HandlerContext {
                         "prompt": prompt,
                         "recent_memories": memories,
                         "payload_json": claimed.event.payload_json,
+                        "coalesced_event_ids": coalesced_ids,
+                        "coalesced_count": coalesced_count,
                     }));
                 }
                 Ok(None) => {
@@ -1418,6 +1507,21 @@ mod tests {
         assert_eq!(renewals.len(), 1);
         assert_eq!(renewals[0].0, "rt_active");
         assert!(registry.runs_needing_renewal(1_100).is_empty());
+    }
+
+    #[test]
+    fn registry_returns_the_active_run_for_an_agent() {
+        let registry = ActiveRunRegistry::default();
+        let mut active = state();
+        active.leased_until = 1_000;
+        registry.register("rt_active".to_string(), active);
+
+        assert_eq!(
+            registry.active_run_id_for_agent("agent-a", 999).as_deref(),
+            Some("run_1")
+        );
+        assert_eq!(registry.active_run_id_for_agent("agent-a", 1_000), None);
+        assert_eq!(registry.active_run_id_for_agent("agent-b", 999), None);
     }
 
     #[test]

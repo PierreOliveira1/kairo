@@ -8,7 +8,8 @@ pub use config::{
     is_valid_agent_id, load_agent, load_all_agents, load_global_config, AgentConfig,
     AgentIdentityConfig, AgentScheduleConfig, AgentWatcherConfig, BudgetConfig, DaemonConfig,
     GlobalConfig, HooksConfig, KairoPaths, LlmConfig, SessionConfig, SessionDelivery, SourceConfig,
-    TriageConfig, MAX_SESSION_LEASE_SECS, MIN_SOURCE_INTERVAL_SECS,
+    TriageConfig, DEFAULT_COALESCE_MAX_EVENTS, DEFAULT_STEER_MIN_PRIORITY, MAX_COALESCE_EVENTS,
+    MAX_SESSION_LEASE_SECS, MIN_SOURCE_INTERVAL_SECS,
 };
 pub use domain::{
     now_epoch_ms, AgentMode, EntityLock, EventRecord, EventStatus, MemoryKind, MemoryRecord,

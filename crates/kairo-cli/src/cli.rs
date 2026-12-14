@@ -102,6 +102,17 @@ pub enum Command {
         json: bool,
     },
 
+    /// Drains queued or steered events into the active run.
+    Inbox {
+        /// Agent whose session token authorizes the call.
+        #[arg(long)]
+        agent: Option<String>,
+
+        /// Print the response as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Waits for a ready event for a session.
     Wait {
         /// Agent claiming the event.
@@ -610,6 +621,9 @@ pub enum WakeDriverCommand {
 
         #[arg(long)]
         reason: Option<String>,
+
+        #[arg(long, env = "KAIRO_WAKE_MODE", default_value = "wake")]
+        mode: String,
     },
 
     Tmux {
@@ -624,6 +638,9 @@ pub enum WakeDriverCommand {
 
         #[arg(long)]
         reason: Option<String>,
+
+        #[arg(long, env = "KAIRO_WAKE_MODE", default_value = "wake")]
+        mode: String,
     },
 }
 
@@ -823,6 +840,38 @@ mod tests {
             .expect("agent flag after the subcommand");
         match after.command {
             Command::Mem { agent, .. } => assert_eq!(agent.as_deref(), Some("agent-a")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inbox_and_wake_mode_parse() {
+        let inbox = Cli::try_parse_from(["kairo", "inbox", "--agent", "example", "--json"])
+            .expect("valid inbox");
+        match inbox.command {
+            Command::Inbox { agent, json } => {
+                assert_eq!(agent.as_deref(), Some("example"));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let wake = Cli::try_parse_from([
+            "kairo",
+            "wake-driver",
+            "opencode",
+            "--session",
+            "sess_1",
+            "--agent",
+            "example",
+            "--mode",
+            "steer",
+        ])
+        .expect("valid wake driver");
+        match wake.command {
+            Command::WakeDriver {
+                action: WakeDriverCommand::Opencode { mode, .. },
+            } => assert_eq!(mode, "steer"),
             other => panic!("unexpected command: {other:?}"),
         }
     }

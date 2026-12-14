@@ -24,7 +24,7 @@ use crate::agent_mgmt;
 use crate::hooks::{dispatch_hook_best_effort, HookEvent};
 use crate::hygiene::run_memory_hygiene;
 use crate::ipc_handler::{ActiveRunRegistry, DaemonIpcHandler};
-use crate::session;
+use crate::session::{self, WakeMode};
 use crate::triage::{run_triage, TriageOutcome};
 
 pub(crate) type SharedAgents = Arc<RwLock<HashMap<String, AgentConfig>>>;
@@ -827,6 +827,7 @@ impl ExecutionContext {
             event,
             run_id,
             lock_key,
+            coalesced: _,
         } = claimed;
 
         let agent = self
@@ -1205,7 +1206,42 @@ async fn maybe_wake_agent(
         }
     }
 
-    if registry.has_active_session_for_agent(agent_id, now_ms) {
+    if let Some(active_run_id) = registry.active_run_id_for_agent(agent_id, now_ms) {
+        if !agent.session.steer_enabled {
+            return;
+        }
+        match db
+            .claim_pending_steer_event(
+                agent_id.to_string(),
+                active_run_id,
+                agent.session.steer_min_priority,
+                now_ms,
+            )
+            .await
+        {
+            Ok(Some((event, pending_count))) => {
+                let wake_cmd = wake_cmd.to_string();
+                let agent_id = agent_id.to_string();
+                let wake_agent_id = agent_id.clone();
+                let paths = paths.clone();
+                let handle = tokio::spawn(async move {
+                    session::dispatch_wake_cmd_with_mode(
+                        &wake_cmd,
+                        &wake_agent_id,
+                        &event,
+                        pending_count,
+                        &paths,
+                        WakeMode::Steer,
+                    )
+                    .await;
+                });
+                in_flight_wakes.lock().await.insert(agent_id, handle);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, agent_id, "failed to claim steer event");
+            }
+        }
         return;
     }
 

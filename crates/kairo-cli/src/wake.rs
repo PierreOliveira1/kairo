@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context};
 use kairo_core::is_valid_agent_id;
 use serde_json::{json, Value};
+
+use crate::session::WakeMode;
 use tokio::process::Command;
 
 const MAX_WAKE_DETAIL_CHARS: usize = 200;
@@ -56,6 +58,7 @@ pub async fn run_opencode_wake(
     agent_id: &str,
     event_type: Option<&str>,
     reason: Option<&str>,
+    mode: WakeMode,
 ) -> anyhow::Result<()> {
     if !is_valid_session_id(session_id) {
         bail!("invalid opencode session id");
@@ -77,19 +80,14 @@ pub async fn run_opencode_wake(
     if let Ok(Ok(output)) = inbox {
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
-            if inbox_invites_agent(&stdout, agent_id) {
+            if inbox_invites_agent(&stdout, agent_id, mode) {
                 return Ok(());
             }
         }
     }
 
-    let text = wake_prompt(agent_id, event_type, reason);
-    let payload = json!({
-        "text": text,
-        "delivery": "queue",
-        "resume": true,
-    })
-    .to_string();
+    let text = wake_prompt(agent_id, event_type, reason, mode);
+    let payload = opencode_payload(&text, mode);
     let prompt_path = format!("/api/session/{session_id}/prompt");
     let mut prompt_command = direct_command(&opencode);
     prompt_command
@@ -117,6 +115,7 @@ pub async fn run_tmux_wake(
     agent_id: &str,
     event_type: Option<&str>,
     reason: Option<&str>,
+    mode: WakeMode,
 ) -> anyhow::Result<()> {
     if !is_valid_pane(pane) {
         bail!("invalid tmux pane");
@@ -125,7 +124,7 @@ pub async fn run_tmux_wake(
         bail!("invalid agent id");
     }
 
-    let prompt = wake_prompt(agent_id, event_type, reason);
+    let prompt = wake_prompt(agent_id, event_type, reason, mode);
     let mut send = direct_command("tmux");
     send.args(["send-keys", "-t", pane, "-l", prompt.as_str()])
         .stdin(Stdio::null());
@@ -217,8 +216,25 @@ fn session_id_for_directory(value: &Value, current_dir: &Path) -> Option<String>
     }
 }
 
-fn inbox_invites_agent(inbox: &str, agent_id: &str) -> bool {
-    inbox.contains(&format!("kairo next --agent {agent_id}`"))
+fn inbox_invites_agent(inbox: &str, agent_id: &str, mode: WakeMode) -> bool {
+    let command = match mode {
+        WakeMode::Wake => "next",
+        WakeMode::Steer => "inbox",
+    };
+    inbox.contains(&format!("kairo {command} --agent {agent_id}`"))
+}
+
+fn opencode_payload(text: &str, mode: WakeMode) -> String {
+    let delivery = match mode {
+        WakeMode::Wake => "queue",
+        WakeMode::Steer => "steer",
+    };
+    json!({
+        "text": text,
+        "delivery": delivery,
+        "resume": true,
+    })
+    .to_string()
 }
 
 fn detect_tmux_pane() -> Option<String> {
@@ -334,7 +350,12 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-fn wake_prompt(agent_id: &str, event_type: Option<&str>, reason: Option<&str>) -> String {
+fn wake_prompt(
+    agent_id: &str,
+    event_type: Option<&str>,
+    reason: Option<&str>,
+    mode: WakeMode,
+) -> String {
     let mut detail = String::new();
     if let Some(value) = event_type {
         let value = sanitize_wake_text(value);
@@ -349,9 +370,14 @@ fn wake_prompt(agent_id: &str, event_type: Option<&str>, reason: Option<&str>) -
         }
     }
 
-    format!(
-        "Kairo event for agent {agent_id}{detail}. Run `kairo next --agent {agent_id}`, review the Partner Context Brief, act or stay quiet if healthy, and finish with `kairo run finish --agent {agent_id}`."
-    )
+    match mode {
+        WakeMode::Wake => format!(
+            "Kairo event for agent {agent_id}{detail}. Run `kairo next --agent {agent_id}`, review the Partner Context Brief, act or stay quiet if healthy, and finish with `kairo run finish --agent {agent_id}`."
+        ),
+        WakeMode::Steer => format!(
+            "Urgent update arrived for agent {agent_id}{detail}. Run `kairo inbox --agent {agent_id}` now to absorb it into your active run before continuing."
+        ),
+    }
 }
 
 fn sanitize_wake_text(value: &str) -> String {
@@ -455,13 +481,31 @@ mod tests {
 
     #[test]
     fn inbox_dedup_requires_the_exact_agent_name() {
-        let ops = wake_prompt("ops", None, None);
-        assert!(inbox_invites_agent(&ops, "ops"));
-        assert!(!inbox_invites_agent(&ops, "ops-2"));
+        let ops = wake_prompt("ops", None, None, WakeMode::Wake);
+        assert!(inbox_invites_agent(&ops, "ops", WakeMode::Wake));
+        assert!(!inbox_invites_agent(&ops, "ops-2", WakeMode::Wake));
 
-        let ops_two = wake_prompt("ops-2", None, None);
-        assert!(inbox_invites_agent(&ops_two, "ops-2"));
-        assert!(!inbox_invites_agent(&ops_two, "ops"));
+        let ops_two = wake_prompt("ops-2", None, None, WakeMode::Wake);
+        assert!(inbox_invites_agent(&ops_two, "ops-2", WakeMode::Wake));
+        assert!(!inbox_invites_agent(&ops_two, "ops", WakeMode::Wake));
+
+        let steer = wake_prompt("ops", None, None, WakeMode::Steer);
+        assert!(steer.contains("kairo inbox --agent ops"));
+        assert!(inbox_invites_agent(&steer, "ops", WakeMode::Steer));
+        assert!(!inbox_invites_agent(&steer, "ops-2", WakeMode::Steer));
+        assert!(!inbox_invites_agent(&steer, "ops", WakeMode::Wake));
+    }
+
+    #[test]
+    fn opencode_payload_uses_steer_delivery() {
+        let payload = opencode_payload("steer text", WakeMode::Steer);
+        let value: Value = serde_json::from_str(&payload).expect("steer payload");
+        assert_eq!(value["delivery"], json!("steer"));
+        assert_eq!(value["text"], json!("steer text"));
+
+        let payload = opencode_payload("wake text", WakeMode::Wake);
+        let value: Value = serde_json::from_str(&payload).expect("wake payload");
+        assert_eq!(value["delivery"], json!("queue"));
     }
 
     #[tokio::test]

@@ -363,6 +363,7 @@ async fn triage_http_decisions_are_applied() {
             60_000,
             true,
             "session".to_string(),
+            1,
         )
         .await
         .expect("claim ready event");

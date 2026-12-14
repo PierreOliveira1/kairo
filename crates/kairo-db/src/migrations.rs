@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS events (
     available_at  INTEGER NOT NULL,
     created_at    INTEGER NOT NULL,
     triaged       INTEGER NOT NULL DEFAULT 0,
+    claimed_by_run TEXT,
+    steered_at     INTEGER,
     UNIQUE (agent_id, dedup_key)
 );
 
@@ -31,6 +33,9 @@ CREATE INDEX IF NOT EXISTS idx_events_poll
 
 CREATE INDEX IF NOT EXISTS idx_events_ready
     ON events (agent_id, status, triaged, available_at, priority DESC);
+
+CREATE INDEX IF NOT EXISTS idx_events_claimed_run
+    ON events (claimed_by_run);
 
 CREATE TABLE IF NOT EXISTS entity_locks (
     lock_key       TEXT PRIMARY KEY,
@@ -215,6 +220,8 @@ CREATE INDEX IF NOT EXISTS idx_sources_due
     ON sources (enabled, next_check_at);
 "#;
 
+const MIGRATION_VERSION_V5: i64 = 5;
+
 pub fn configure_pragmas(conn: &Connection) -> Result<(), DbError> {
     conn.busy_timeout(Duration::from_millis(5000))?;
 
@@ -273,8 +280,47 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
 
     apply_migration(&tx, MIGRATION_VERSION_V4, SCHEMA_V4)?;
 
+    apply_migration_v5(&tx)?;
+
     tx.commit()?;
     Ok(())
+}
+
+fn apply_migration_v5(tx: &Transaction<'_>) -> Result<(), DbError> {
+    let already_applied: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?1)",
+        params![MIGRATION_VERSION_V5],
+        |row| row.get(0),
+    )?;
+    if already_applied {
+        return Ok(());
+    }
+
+    let columns = table_columns(tx, "events")?;
+    if !columns.iter().any(|column| column == "claimed_by_run") {
+        tx.execute_batch("ALTER TABLE events ADD COLUMN claimed_by_run TEXT;")?;
+    }
+    if !columns.iter().any(|column| column == "steered_at") {
+        tx.execute_batch("ALTER TABLE events ADD COLUMN steered_at INTEGER;")?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_events_claimed_run ON events (claimed_by_run);",
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+        params![MIGRATION_VERSION_V5, now_epoch_ms()],
+    )?;
+    Ok(())
+}
+
+fn table_columns(tx: &Transaction<'_>, table: &str) -> Result<Vec<String>, DbError> {
+    let mut statement = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+    let mut columns = Vec::new();
+    for row in rows {
+        columns.push(row?);
+    }
+    Ok(columns)
 }
 
 fn apply_migration(tx: &Transaction<'_>, version: i64, schema: &str) -> Result<(), DbError> {
@@ -346,7 +392,79 @@ mod tests {
                 row.get(0)
             })
             .expect("latest migration");
-        assert_eq!(version, MIGRATION_VERSION_V4);
+        assert_eq!(version, MIGRATION_VERSION_V5);
+    }
+
+    fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
+        let mut statement = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .expect("table info");
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("table columns");
+        for row in rows {
+            if row.expect("column") == column {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn v5_preserves_v4_events_and_adds_claim_and_steer_columns() {
+        let conn = Connection::open_in_memory().expect("memory database");
+        conn.execute_batch(SCHEMA_V1).expect("v1 schema");
+        conn.execute_batch(SCHEMA_V2).expect("v2 schema");
+        conn.execute_batch(SCHEMA_V3).expect("v3 schema");
+        conn.execute_batch(SCHEMA_V4).expect("v4 schema");
+        conn.execute_batch(
+            "DROP INDEX idx_events_claimed_run;
+             ALTER TABLE events DROP COLUMN claimed_by_run;
+             ALTER TABLE events DROP COLUMN steered_at;
+             CREATE TABLE schema_migrations (
+                 version     INTEGER PRIMARY KEY,
+                 applied_at  INTEGER NOT NULL
+             );
+             INSERT INTO schema_migrations (version, applied_at)
+             VALUES (1, 1), (2, 2), (3, 3), (4, 4);",
+        )
+        .expect("legacy migrations");
+        conn.execute(
+            "INSERT INTO events (
+                id, agent_id, event_type, payload_json, status, available_at, created_at, triaged
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+            params!["evt_old", "agent-a", "message", "{}", "pending", 1_000, 1_000],
+        )
+        .expect("legacy event");
+
+        run_migrations(&conn).expect("migrate legacy database");
+        run_migrations(&conn).expect("migrations are idempotent");
+
+        assert!(column_exists(&conn, "events", "claimed_by_run"));
+        assert!(column_exists(&conn, "events", "steered_at"));
+        let event: String = conn
+            .query_row(
+                "SELECT agent_id FROM events WHERE id = 'evt_old'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("event survives");
+        assert_eq!(event, "agent-a");
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_events_claimed_run'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("claimed run index");
+        assert_eq!(index, 1);
+        let version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .expect("latest migration");
+        assert_eq!(version, MIGRATION_VERSION_V5);
     }
 
     #[test]
@@ -416,6 +534,6 @@ mod tests {
                 row.get(0)
             })
             .expect("latest migration");
-        assert_eq!(version, MIGRATION_VERSION_V4);
+        assert_eq!(version, MIGRATION_VERSION_V5);
     }
 }

@@ -245,6 +245,7 @@ async fn entity_lock_is_exclusive_and_other_entities_claim_in_parallel() {
             60_000,
             true,
             "session".to_string(),
+            1,
         )
         .await
         .expect("claim first")
@@ -256,6 +257,7 @@ async fn entity_lock_is_exclusive_and_other_entities_claim_in_parallel() {
             60_000,
             true,
             "session".to_string(),
+            1,
         )
         .await
         .expect("claim second")
@@ -279,6 +281,7 @@ async fn entity_lock_is_exclusive_and_other_entities_claim_in_parallel() {
             60_000,
             true,
             "session".to_string(),
+            1,
         )
         .await
         .expect("claim third");

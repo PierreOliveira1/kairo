@@ -218,6 +218,9 @@ pub enum SessionDelivery {
 }
 
 pub const MAX_SESSION_LEASE_SECS: u64 = 86_400;
+pub const DEFAULT_COALESCE_MAX_EVENTS: usize = 10;
+pub const MAX_COALESCE_EVENTS: usize = 50;
+pub const DEFAULT_STEER_MIN_PRIORITY: i64 = 80;
 
 const MAX_AGENT_SCHEDULE_PAYLOAD_BYTES: usize = 16 * 1024;
 
@@ -230,6 +233,9 @@ pub struct SessionConfig {
     pub lease_secs: u64,
     #[serde(default)]
     pub require_attach: bool,
+    pub coalesce_max_events: usize,
+    pub steer_enabled: bool,
+    pub steer_min_priority: i64,
 }
 
 impl Default for SessionConfig {
@@ -240,6 +246,9 @@ impl Default for SessionConfig {
             wake_cooldown_secs: 10,
             lease_secs: 1_800,
             require_attach: false,
+            coalesce_max_events: DEFAULT_COALESCE_MAX_EVENTS,
+            steer_enabled: true,
+            steer_min_priority: DEFAULT_STEER_MIN_PRIORITY,
         }
     }
 }
@@ -626,6 +635,13 @@ fn validate_agent_session(config: &AgentConfig, source: &Path) -> Result<(), Cor
         return Err(CoreError::InvalidConfig(format!(
             "session.lease_secs ({}) must be between 10 and {MAX_SESSION_LEASE_SECS} in {}",
             session.lease_secs,
+            source.display()
+        )));
+    }
+    if !(1..=MAX_COALESCE_EVENTS).contains(&session.coalesce_max_events) {
+        return Err(CoreError::InvalidConfig(format!(
+            "session.coalesce_max_events ({}) must be between 1 and {MAX_COALESCE_EVENTS} in {}",
+            session.coalesce_max_events,
             source.display()
         )));
     }
@@ -1094,6 +1110,9 @@ max_wakeups_chain = 5
         assert_eq!(config.session.wake_cooldown_secs, 10);
         assert_eq!(config.session.lease_secs, 1_800);
         assert!(!config.session.require_attach);
+        assert_eq!(config.session.coalesce_max_events, 10);
+        assert!(config.session.steer_enabled);
+        assert_eq!(config.session.steer_min_priority, 80);
         assert_eq!(config.budget.max_usd_per_day, 20.0);
         assert_eq!(config.budget.max_wakeups_chain, 5);
         assert_eq!(config.budget.cooldown_secs, 0);
@@ -1121,6 +1140,9 @@ wake_cmd = "/usr/local/bin/wake"
 wake_cooldown_secs = 5
 lease_secs = 60
 require_attach = true
+coalesce_max_events = 25
+steer_enabled = false
+steer_min_priority = 90
 
 [budget]
 max_usd_per_day = 2.5
@@ -1157,6 +1179,9 @@ on_digest_ready = "https://ops.example.com/digest"
         assert_eq!(config.session.wake_cooldown_secs, 5);
         assert_eq!(config.session.lease_secs, 60);
         assert!(config.session.require_attach);
+        assert_eq!(config.session.coalesce_max_events, 25);
+        assert!(!config.session.steer_enabled);
+        assert_eq!(config.session.steer_min_priority, 90);
         assert_eq!(config.budget.max_usd_per_day, 2.5);
         assert_eq!(config.budget.max_wakeups_chain, 4);
         assert_eq!(config.budget.cooldown_secs, 30);
@@ -1308,6 +1333,35 @@ on_digest_ready = "https://ops.example.com/digest"
             ),
         );
         load_agent(&path).expect("maximum session lease is valid");
+    }
+
+    #[test]
+    fn load_agent_rejects_invalid_coalesce_max_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent.toml");
+
+        for value in ["0", "51"] {
+            write(
+                &path,
+                AGENT_TOML.replace(
+                    "[budget]",
+                    &format!("[session]\ncoalesce_max_events = {value}\n\n[budget]"),
+                ),
+            );
+            assert!(
+                matches!(load_agent(&path), Err(CoreError::InvalidConfig(_))),
+                "coalesce_max_events {value} should be rejected"
+            );
+        }
+
+        write(
+            &path,
+            AGENT_TOML.replace(
+                "[budget]",
+                &format!("[session]\ncoalesce_max_events = {MAX_COALESCE_EVENTS}\n\n[budget]"),
+            ),
+        );
+        load_agent(&path).expect("maximum coalesce events is valid");
     }
 
     #[test]

@@ -9,7 +9,7 @@ use kairo_core::{
     new_watcher_id, next_schedule_epoch_ms_after_occurrence, now_epoch_ms, AgentMode, EventRecord,
     EventStatus, MemoryKind, MemoryRecord, NewEvent, RunCompletion, RunRecord, RunStage, RunStatus,
     ScheduleRecord, SourceRecord, ThreadPriority, ThreadRecord, ThreadStatus, WatcherMode,
-    WatcherRecord,
+    WatcherRecord, MAX_COALESCE_EVENTS,
 };
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, Value as SqlValue, ValueRef};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
@@ -70,6 +70,7 @@ pub struct ClaimedEvent {
     pub event: EventRecord,
     pub run_id: String,
     pub lock_key: String,
+    pub coalesced: Vec<EventRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -343,6 +344,7 @@ impl DbHandle {
         lease_ms: i64,
         require_triaged: bool,
         runner_name: String,
+        coalesce_max_events: usize,
     ) -> Result<Option<(ClaimedEvent, bool)>, DbError> {
         self.request(|reply| DbCommand::ClaimSessionEvent {
             agent_id,
@@ -350,6 +352,43 @@ impl DbHandle {
             lease_ms,
             require_triaged,
             runner_name,
+            coalesce_max_events,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn drain_inbox_events(
+        &self,
+        agent_id: String,
+        run_id: String,
+        active_entity_id: Option<String>,
+        max_events: usize,
+        now_ms: i64,
+    ) -> Result<Vec<EventRecord>, DbError> {
+        self.request(|reply| DbCommand::DrainInbox {
+            agent_id,
+            run_id,
+            active_entity_id,
+            max_events,
+            now_ms,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn claim_pending_steer_event(
+        &self,
+        agent_id: String,
+        active_run_id: String,
+        min_priority: i64,
+        now_ms: i64,
+    ) -> Result<Option<(EventRecord, u64)>, DbError> {
+        self.request(|reply| DbCommand::ClaimPendingSteerEvent {
+            agent_id,
+            active_run_id,
+            min_priority,
+            now_ms,
             reply,
         })
         .await
@@ -947,7 +986,23 @@ enum DbCommand {
         lease_ms: i64,
         require_triaged: bool,
         runner_name: String,
+        coalesce_max_events: usize,
         reply: oneshot::Sender<Result<Option<(ClaimedEvent, bool)>, DbError>>,
+    },
+    DrainInbox {
+        agent_id: String,
+        run_id: String,
+        active_entity_id: Option<String>,
+        max_events: usize,
+        now_ms: i64,
+        reply: oneshot::Sender<Result<Vec<EventRecord>, DbError>>,
+    },
+    ClaimPendingSteerEvent {
+        agent_id: String,
+        active_run_id: String,
+        min_priority: i64,
+        now_ms: i64,
+        reply: oneshot::Sender<Result<Option<(EventRecord, u64)>, DbError>>,
     },
     PeekReadyEventForWake {
         agent_id: String,
@@ -1253,6 +1308,7 @@ fn writer_loop(mut connection: Connection, mut rx: mpsc::Receiver<DbCommand>) {
                 lease_ms,
                 require_triaged,
                 runner_name,
+                coalesce_max_events,
                 reply,
             } => {
                 let result = claim_session_event_sync(
@@ -1262,6 +1318,41 @@ fn writer_loop(mut connection: Connection, mut rx: mpsc::Receiver<DbCommand>) {
                     lease_ms,
                     require_triaged,
                     &runner_name,
+                    coalesce_max_events,
+                );
+                let _ = reply.send(result);
+            }
+            DbCommand::DrainInbox {
+                agent_id,
+                run_id,
+                active_entity_id,
+                max_events,
+                now_ms,
+                reply,
+            } => {
+                let result = drain_inbox_events_sync(
+                    &mut connection,
+                    &agent_id,
+                    &run_id,
+                    active_entity_id.as_deref(),
+                    max_events,
+                    now_ms,
+                );
+                let _ = reply.send(result);
+            }
+            DbCommand::ClaimPendingSteerEvent {
+                agent_id,
+                active_run_id,
+                min_priority,
+                now_ms,
+                reply,
+            } => {
+                let result = claim_pending_steer_event_sync(
+                    &mut connection,
+                    &agent_id,
+                    &active_run_id,
+                    min_priority,
+                    now_ms,
                 );
                 let _ = reply.send(result);
             }
@@ -1789,6 +1880,7 @@ fn claim_next_event_sync(
         event,
         run_id,
         lock_key,
+        coalesced: Vec::new(),
     }))
 }
 
@@ -1817,8 +1909,8 @@ fn recover_expired_leases(tx: &Transaction<'_>, now_ms: i64) -> Result<(), DbErr
         )?;
         tx.execute(
             "UPDATE events
-             SET status = ?2
-             WHERE id = (SELECT event_id FROM runs WHERE id = ?1)
+             SET status = ?2, claimed_by_run = NULL, steered_at = NULL
+             WHERE (id = (SELECT event_id FROM runs WHERE id = ?1) OR claimed_by_run = ?1)
                AND status = ?3",
             params![
                 run_id,
@@ -1874,6 +1966,7 @@ fn claim_session_event_sync(
     lease_ms: i64,
     require_triaged: bool,
     runner_name: &str,
+    coalesce_max_events: usize,
 ) -> Result<Option<(ClaimedEvent, bool)>, DbError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -1927,9 +2020,58 @@ fn claim_session_event_sync(
         params![lock_key, run_id, now_ms.saturating_add(lease_ms)],
     )?;
     tx.execute(
-        "UPDATE events SET status = ?2 WHERE id = ?1",
-        params![event.id, EventStatus::Processing.as_str()],
+        "UPDATE events SET status = ?2, claimed_by_run = ?3 WHERE id = ?1",
+        params![event.id, EventStatus::Processing.as_str(), run_id],
     )?;
+
+    let coalesce_max_events = coalesce_max_events.clamp(1, MAX_COALESCE_EVENTS);
+    let mut coalesced = Vec::new();
+    if coalesce_max_events > 1 {
+        if let Some(entity_id) = event.entity_id.as_deref() {
+            let limit = i64::try_from(coalesce_max_events - 1).unwrap_or(i64::MAX);
+            let extras = {
+                let mut statement = tx.prepare(&format!(
+                    "SELECT {EVENT_COLUMNS}
+                     FROM events
+                     WHERE agent_id = ?1
+                       AND entity_id = ?2
+                       AND status = ?3
+                       AND available_at <= ?4
+                       AND id != ?5
+                     ORDER BY priority DESC, created_at ASC, id ASC
+                     LIMIT ?6"
+                ))?;
+                let rows = statement.query_map(
+                    params![
+                        event.agent_id,
+                        entity_id,
+                        EventStatus::Pending.as_str(),
+                        now_ms,
+                        event.id,
+                        limit
+                    ],
+                    event_from_row,
+                )?;
+                let mut extras = Vec::new();
+                for row in rows {
+                    extras.push(row?);
+                }
+                extras
+            };
+
+            for mut extra in extras {
+                tx.execute(
+                    "UPDATE events
+                     SET status = ?2, claimed_by_run = ?3
+                     WHERE id = ?1",
+                    params![extra.id, EventStatus::Processing.as_str(), run_id],
+                )?;
+                extra.status = EventStatus::Processing;
+                coalesced.push(extra);
+            }
+        }
+    }
+
     tx.execute(
         "INSERT INTO runs (
             id, agent_id, event_id, entity_id, runner_name, stage, status,
@@ -1957,9 +2099,181 @@ fn claim_session_event_sync(
             event,
             run_id,
             lock_key,
+            coalesced,
         },
         was_triaged,
     )))
+}
+
+fn drain_inbox_events_sync(
+    connection: &mut Connection,
+    agent_id: &str,
+    run_id: &str,
+    active_entity_id: Option<&str>,
+    max_events: usize,
+    now_ms: i64,
+) -> Result<Vec<EventRecord>, DbError> {
+    let max_events = max_events.clamp(1, MAX_COALESCE_EVENTS);
+    let limit = i64::try_from(max_events).unwrap_or(i64::MAX);
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    recover_expired_leases(&tx, now_ms)?;
+
+    let selected = {
+        let mut statement = tx.prepare(&format!(
+            "SELECT {EVENT_COLUMNS}
+             FROM events
+             WHERE agent_id = ?1
+               AND status = ?2
+               AND available_at <= ?3
+               AND (
+                   entity_id IS ?4
+                   OR NOT EXISTS (
+                       SELECT 1 FROM entity_locks
+                       WHERE lock_key = CASE
+                           WHEN events.entity_id IS NULL THEN events.agent_id
+                           ELSE events.agent_id || ':' || events.entity_id
+                       END
+                       AND holder_run_id != ?5
+                   )
+               )
+             ORDER BY priority DESC, created_at ASC, id ASC
+             LIMIT ?6"
+        ))?;
+        let rows = statement.query_map(
+            params![
+                agent_id,
+                EventStatus::Pending.as_str(),
+                now_ms,
+                active_entity_id,
+                run_id,
+                limit
+            ],
+            event_from_row,
+        )?;
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row?);
+        }
+        events
+    };
+
+    let mut absorbed = Vec::with_capacity(selected.len());
+    for mut event in selected {
+        tx.execute(
+            "UPDATE events
+             SET status = ?2, claimed_by_run = ?3
+             WHERE id = ?1",
+            params![event.id, EventStatus::Processing.as_str(), run_id],
+        )?;
+        event.status = EventStatus::Processing;
+        absorbed.push(event);
+    }
+
+    tx.commit()?;
+    Ok(absorbed)
+}
+
+fn claim_pending_steer_event_sync(
+    connection: &mut Connection,
+    agent_id: &str,
+    active_run_id: &str,
+    min_priority: i64,
+    now_ms: i64,
+) -> Result<Option<(EventRecord, u64)>, DbError> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let count: i64 = tx.query_row(
+        "SELECT COUNT(*)
+         FROM events
+         WHERE agent_id = ?1
+           AND status = ?2
+           AND available_at <= ?3
+           AND priority >= ?4
+           AND steered_at IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM entity_locks
+               WHERE lock_key = CASE
+                   WHEN events.entity_id IS NULL THEN events.agent_id
+                   ELSE events.agent_id || ':' || events.entity_id
+               END
+               AND holder_run_id != ?5
+           )",
+        params![
+            agent_id,
+            EventStatus::Pending.as_str(),
+            now_ms,
+            min_priority,
+            active_run_id
+        ],
+        |row| row.get(0),
+    )?;
+    if count == 0 {
+        tx.commit()?;
+        return Ok(None);
+    }
+    let count = u64::try_from(count)
+        .map_err(|_| DbError::InvalidData("negative steer event count".to_string()))?;
+
+    let top = {
+        let mut statement = tx.prepare(&format!(
+            "SELECT {EVENT_COLUMNS}
+             FROM events
+             WHERE agent_id = ?1
+               AND status = ?2
+               AND available_at <= ?3
+               AND priority >= ?4
+               AND steered_at IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM entity_locks
+                   WHERE lock_key = CASE
+                       WHEN events.entity_id IS NULL THEN events.agent_id
+                       ELSE events.agent_id || ':' || events.entity_id
+                   END
+                   AND holder_run_id != ?5
+               )
+             ORDER BY priority DESC, created_at ASC, id ASC
+             LIMIT 1"
+        ))?;
+        let mut rows = statement.query(params![
+            agent_id,
+            EventStatus::Pending.as_str(),
+            now_ms,
+            min_priority,
+            active_run_id
+        ])?;
+        match rows.next()? {
+            Some(row) => Some(event_from_row(row)?),
+            None => None,
+        }
+    };
+
+    tx.execute(
+        "UPDATE events
+         SET steered_at = ?2
+         WHERE agent_id = ?1
+           AND status = ?3
+           AND available_at <= ?4
+           AND priority >= ?5
+           AND steered_at IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM entity_locks
+               WHERE lock_key = CASE
+                   WHEN events.entity_id IS NULL THEN events.agent_id
+                   ELSE events.agent_id || ':' || events.entity_id
+               END
+               AND holder_run_id != ?6
+           )",
+        params![
+            agent_id,
+            now_ms,
+            EventStatus::Pending.as_str(),
+            now_ms,
+            min_priority,
+            active_run_id
+        ],
+    )?;
+    tx.commit()?;
+
+    Ok(top.map(|event| (event, count)))
 }
 
 fn peek_ready_event_for_wake_sync(
@@ -2083,13 +2397,49 @@ fn complete_run_sync(
     )?;
     if let Some(event_id) = event_id {
         tx.execute(
-            "UPDATE events SET status = ?2 WHERE id = ?1 AND status = ?3",
-            params![
-                event_id,
-                completion.event_status.as_str(),
-                EventStatus::Processing.as_str(),
-            ],
+            "UPDATE events SET status = ?2, claimed_by_run = NULL WHERE id = ?1",
+            params![event_id, completion.event_status.as_str()],
         )?;
+    }
+
+    if completion.event_status == EventStatus::Failed {
+        match event_id {
+            Some(event_id) => {
+                tx.execute(
+                    "UPDATE events
+                     SET status = ?1, claimed_by_run = NULL, steered_at = NULL
+                     WHERE claimed_by_run = ?2 AND id != ?3",
+                    params![EventStatus::Pending.as_str(), run_id, event_id],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "UPDATE events
+                     SET status = ?1, claimed_by_run = NULL, steered_at = NULL
+                     WHERE claimed_by_run = ?2",
+                    params![EventStatus::Pending.as_str(), run_id],
+                )?;
+            }
+        }
+    } else {
+        match event_id {
+            Some(event_id) => {
+                tx.execute(
+                    "UPDATE events
+                     SET status = ?1, claimed_by_run = NULL
+                     WHERE claimed_by_run = ?2 AND id != ?3",
+                    params![completion.event_status.as_str(), run_id, event_id],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "UPDATE events
+                     SET status = ?1, claimed_by_run = NULL
+                     WHERE claimed_by_run = ?2",
+                    params![completion.event_status.as_str(), run_id],
+                )?;
+            }
+        }
     }
     tx.commit()?;
     Ok(())
@@ -2178,12 +2528,23 @@ fn defer_event_sync(
     )?;
     tx.execute(
         "UPDATE events
-         SET status = ?2, available_at = ?3
+         SET status = ?2, available_at = ?3, claimed_by_run = NULL, steered_at = NULL
          WHERE id = ?1 AND status = ?4",
         params![
             event_id,
             EventStatus::Pending.as_str(),
             new_available_at,
+            EventStatus::Processing.as_str(),
+        ],
+    )?;
+    tx.execute(
+        "UPDATE events
+         SET status = ?1, available_at = ?2, claimed_by_run = NULL, steered_at = NULL
+         WHERE claimed_by_run = ?3 AND status = ?4",
+        params![
+            EventStatus::Pending.as_str(),
+            new_available_at,
+            run_id,
             EventStatus::Processing.as_str(),
         ],
     )?;
@@ -3846,6 +4207,24 @@ mod tests {
         }
     }
 
+    fn event_for(
+        agent_id: &str,
+        entity_id: Option<&str>,
+        dedup_key: &str,
+        priority: i64,
+    ) -> NewEvent {
+        NewEvent {
+            agent_id: agent_id.to_string(),
+            event_type: "message".to_string(),
+            entity_id: entity_id.map(ToString::to_string),
+            dedup_key: Some(dedup_key.to_string()),
+            payload_json: "{}".to_string(),
+            priority,
+            wakeup_depth: 0,
+            available_at: 0,
+        }
+    }
+
     async fn open_db(dir: &TempDir) -> (DbHandle, PathBuf) {
         let path = dir.path().join("kairo.db");
         let handle = DbHandle::open(&path).await.expect("open database");
@@ -3893,7 +4272,7 @@ mod tests {
                 row.get(0)
             })
             .expect("recorded migrations");
-        assert_eq!(migrations, 4);
+        assert_eq!(migrations, 5);
 
         let triaged_column: i64 = connection
             .query_row(
@@ -3903,6 +4282,24 @@ mod tests {
             )
             .expect("triaged column");
         assert_eq!(triaged_column, 1);
+
+        let claimed_by_run_column: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('events') WHERE name = 'claimed_by_run'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("claimed_by_run column");
+        assert_eq!(claimed_by_run_column, 1);
+
+        let steered_at_column: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('events') WHERE name = 'steered_at'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("steered_at column");
+        assert_eq!(steered_at_column, 1);
 
         let spec_json_column: i64 = connection
             .query_row(
@@ -4315,6 +4712,480 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claim_session_event_coalesces_same_entity_and_recovers_after_crash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, _path) = open_db(&dir).await;
+        let now = 5_000_000;
+
+        for (dedup, priority) in [("a", 100), ("b", 90), ("c", 80)] {
+            handle
+                .emit_event(event_for("agent-a", Some("entity-1"), dedup, priority))
+                .await
+                .expect("emit same entity");
+        }
+        handle
+            .emit_event(event_for("agent-a", Some("entity-2"), "other", 10))
+            .await
+            .expect("emit other entity");
+
+        let (claimed, was_triaged) = handle
+            .claim_session_event(
+                "agent-a".to_string(),
+                now,
+                60_000,
+                false,
+                "runner".to_string(),
+                10,
+            )
+            .await
+            .expect("claim session")
+            .expect("event available");
+        assert!(!was_triaged);
+        assert_eq!(claimed.event.entity_id.as_deref(), Some("entity-1"));
+        assert_eq!(claimed.coalesced.len(), 2);
+        assert!(claimed
+            .coalesced
+            .iter()
+            .all(|event| event.entity_id.as_deref() == Some("entity-1")));
+        let other = handle
+            .list_runs(Some("agent-a".to_string()), 10)
+            .await
+            .expect("list runs");
+        assert_eq!(other.len(), 1);
+
+        let primary_id = claimed.event.id.clone();
+        let coalesced_ids = claimed
+            .coalesced
+            .iter()
+            .map(|event| event.id.clone())
+            .collect::<Vec<_>>();
+        handle
+            .complete_run(
+                claimed.run_id.clone(),
+                Some(primary_id.clone()),
+                claimed.lock_key.clone(),
+                RunCompletion {
+                    status: RunStatus::Done,
+                    event_status: EventStatus::Done,
+                    tokens_in: 0,
+                    tokens_cached: 0,
+                    tokens_out: 0,
+                    cost_usd: 0.0,
+                    summary: Some("coalesced".to_string()),
+                    error_text: None,
+                    finished_at: now + 10,
+                },
+            )
+            .await
+            .expect("complete coalesced run");
+        for event_id in std::iter::once(primary_id).chain(coalesced_ids) {
+            let event = handle
+                .get_event(event_id)
+                .await
+                .expect("get event")
+                .expect("event exists");
+            assert_eq!(event.status, EventStatus::Done);
+        }
+
+        for (dedup, priority) in [("d", 100), ("e", 90), ("f", 80)] {
+            handle
+                .emit_event(event_for("agent-a", Some("entity-1"), dedup, priority))
+                .await
+                .expect("emit crash batch");
+        }
+        let (crash, _) = handle
+            .claim_session_event(
+                "agent-a".to_string(),
+                now + 20,
+                100,
+                false,
+                "runner".to_string(),
+                10,
+            )
+            .await
+            .expect("claim crash batch")
+            .expect("event available");
+        let crash_ids = std::iter::once(crash.event.id.clone())
+            .chain(crash.coalesced.iter().map(|event| event.id.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(crash_ids.len(), 3);
+
+        handle
+            .peek_ready_event_for_wake("agent-a".to_string(), now + 1_000)
+            .await
+            .expect("recover expired lease");
+        for event_id in crash_ids {
+            let event = handle
+                .get_event(event_id)
+                .await
+                .expect("get recovered event")
+                .expect("event exists");
+            assert_eq!(event.status, EventStatus::Pending);
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_inbox_absorbs_same_entity_and_free_entity_but_not_foreign_locks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, path) = open_db(&dir).await;
+        let now = 6_000_000;
+
+        handle
+            .emit_event(event_for("agent-a", Some("entity-1"), "primary", 100))
+            .await
+            .expect("emit primary");
+        let (claimed, _) = handle
+            .claim_session_event(
+                "agent-a".to_string(),
+                now,
+                60_000,
+                false,
+                "runner".to_string(),
+                1,
+            )
+            .await
+            .expect("claim session")
+            .expect("event available");
+
+        let same = handle
+            .emit_event(event_for("agent-a", Some("entity-1"), "same", 50))
+            .await
+            .expect("emit same entity");
+        let free = handle
+            .emit_event(event_for("agent-a", Some("entity-2"), "free", 60))
+            .await
+            .expect("emit free entity");
+        let blocked = handle
+            .emit_event(event_for("agent-a", Some("entity-3"), "blocked", 70))
+            .await
+            .expect("emit blocked entity");
+        let blocked_id = match blocked {
+            EmitResult::Inserted { id } => id,
+            EmitResult::Deduplicated => panic!("blocked event must insert"),
+        };
+        let same_id = match same {
+            EmitResult::Inserted { id } => id,
+            EmitResult::Deduplicated => panic!("same event must insert"),
+        };
+        let free_id = match free {
+            EmitResult::Inserted { id } => id,
+            EmitResult::Deduplicated => panic!("free event must insert"),
+        };
+
+        let connection = Connection::open(&path).expect("direct connection");
+        connection
+            .execute(
+                "INSERT INTO entity_locks (lock_key, holder_run_id, leased_until)
+                 VALUES (?1, ?2, ?3)",
+                params!["agent-a:entity-3", "run-other", now + 60_000],
+            )
+            .expect("seed foreign lock");
+        drop(connection);
+
+        let absorbed = handle
+            .drain_inbox_events(
+                "agent-a".to_string(),
+                claimed.run_id.clone(),
+                Some("entity-1".to_string()),
+                10,
+                now + 1,
+            )
+            .await
+            .expect("drain inbox");
+        let ids = absorbed
+            .iter()
+            .map(|event| event.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&same_id.as_str()));
+        assert!(ids.contains(&free_id.as_str()));
+        assert!(!ids.contains(&blocked_id.as_str()));
+        assert!(absorbed
+            .iter()
+            .all(|event| event.status == EventStatus::Processing));
+
+        let blocked_event = handle
+            .get_event(blocked_id)
+            .await
+            .expect("get blocked")
+            .expect("blocked exists");
+        assert_eq!(blocked_event.status, EventStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn claim_pending_steer_event_marks_batches_and_ignores_low_priority() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, path) = open_db(&dir).await;
+        let now = 7_000_000;
+
+        let low = handle
+            .emit_event(event_for("agent-a", Some("entity-low"), "low", 10))
+            .await
+            .expect("emit low");
+        handle
+            .emit_event(event_for("agent-a", Some("entity-a"), "high-a", 80))
+            .await
+            .expect("emit high a");
+        handle
+            .emit_event(event_for("agent-a", Some("entity-b"), "high-b", 90))
+            .await
+            .expect("emit high b");
+        let low_id = match low {
+            EmitResult::Inserted { id } => id,
+            EmitResult::Deduplicated => panic!("low event must insert"),
+        };
+
+        let (top, count) = handle
+            .claim_pending_steer_event("agent-a".to_string(), "run-active".to_string(), 80, now)
+            .await
+            .expect("claim steer")
+            .expect("steer event");
+        assert_eq!(count, 2);
+        assert_eq!(top.priority, 90);
+        assert!(handle
+            .claim_pending_steer_event("agent-a".to_string(), "run-active".to_string(), 80, now)
+            .await
+            .expect("claim steer again")
+            .is_none());
+
+        handle
+            .emit_event(event_for("agent-a", Some("entity-c"), "high-c", 85))
+            .await
+            .expect("emit new high");
+        let (top, count) = handle
+            .claim_pending_steer_event("agent-a".to_string(), "run-active".to_string(), 80, now + 1)
+            .await
+            .expect("claim new steer")
+            .expect("new steer event");
+        assert_eq!(count, 1);
+        assert_eq!(top.priority, 85);
+
+        let connection = Connection::open(&path).expect("direct connection");
+        let low_steered: Option<i64> = connection
+            .query_row(
+                "SELECT steered_at FROM events WHERE id = ?1",
+                params![low_id],
+                |row| row.get(0),
+            )
+            .expect("low steered_at");
+        assert_eq!(low_steered, None);
+    }
+
+    #[tokio::test]
+    async fn defer_event_returns_coalesced_events_to_pending_without_claims() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, path) = open_db(&dir).await;
+        let now = 8_000_000;
+
+        for (dedup, priority) in [("a", 100), ("b", 90), ("c", 80)] {
+            handle
+                .emit_event(event_for("agent-a", Some("entity-1"), dedup, priority))
+                .await
+                .expect("emit event");
+        }
+        let (claimed, _) = handle
+            .claim_session_event(
+                "agent-a".to_string(),
+                now,
+                60_000,
+                false,
+                "runner".to_string(),
+                10,
+            )
+            .await
+            .expect("claim session")
+            .expect("event available");
+        let event_ids = std::iter::once(claimed.event.id.clone())
+            .chain(claimed.coalesced.iter().map(|event| event.id.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(event_ids.len(), 3);
+
+        let connection = Connection::open(&path).expect("direct connection");
+        connection
+            .execute(
+                "UPDATE events SET steered_at = ?1 WHERE claimed_by_run = ?2",
+                params![now, claimed.run_id],
+            )
+            .expect("seed steered_at");
+        drop(connection);
+
+        let new_available_at = now + 5_000;
+        handle
+            .defer_event(
+                claimed.run_id.clone(),
+                claimed.event.id.clone(),
+                claimed.lock_key.clone(),
+                new_available_at,
+                RunCompletion {
+                    status: RunStatus::Waiting,
+                    event_status: EventStatus::Pending,
+                    tokens_in: 0,
+                    tokens_cached: 0,
+                    tokens_out: 0,
+                    cost_usd: 0.0,
+                    summary: Some("deferred".to_string()),
+                    error_text: None,
+                    finished_at: now + 1,
+                },
+            )
+            .await
+            .expect("defer run");
+
+        for event_id in event_ids {
+            let event = handle
+                .get_event(event_id)
+                .await
+                .expect("get event")
+                .expect("event exists");
+            assert_eq!(event.status, EventStatus::Pending);
+            assert_eq!(event.available_at, new_available_at);
+        }
+        let connection = Connection::open(&path).expect("direct connection");
+        let claimed_or_steered: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM events
+                 WHERE claimed_by_run IS NOT NULL OR steered_at IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("claimed or steered count");
+        assert_eq!(claimed_or_steered, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_completion_returns_coalesced_events_to_pending() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, path) = open_db(&dir).await;
+        let now = 8_100_000;
+
+        for (dedup, priority) in [("a", 100), ("b", 90)] {
+            handle
+                .emit_event(event_for("agent-a", Some("entity-1"), dedup, priority))
+                .await
+                .expect("emit event");
+        }
+        let (claimed, _) = handle
+            .claim_session_event(
+                "agent-a".to_string(),
+                now,
+                60_000,
+                false,
+                "runner".to_string(),
+                10,
+            )
+            .await
+            .expect("claim session")
+            .expect("event available");
+        assert_eq!(claimed.coalesced.len(), 1);
+        let coalesced_id = claimed.coalesced[0].id.clone();
+        let connection = Connection::open(&path).expect("direct connection");
+        connection
+            .execute(
+                "UPDATE events SET steered_at = ?1 WHERE id = ?2",
+                params![now, coalesced_id],
+            )
+            .expect("seed steered_at");
+        drop(connection);
+
+        handle
+            .complete_run(
+                claimed.run_id.clone(),
+                Some(claimed.event.id.clone()),
+                claimed.lock_key.clone(),
+                RunCompletion {
+                    status: RunStatus::Failed,
+                    event_status: EventStatus::Failed,
+                    tokens_in: 0,
+                    tokens_cached: 0,
+                    tokens_out: 0,
+                    cost_usd: 0.0,
+                    summary: None,
+                    error_text: Some("failed".to_string()),
+                    finished_at: now + 1,
+                },
+            )
+            .await
+            .expect("complete failed run");
+
+        let primary = handle
+            .get_event(claimed.event.id)
+            .await
+            .expect("get primary")
+            .expect("primary exists");
+        assert_eq!(primary.status, EventStatus::Failed);
+        let coalesced = handle
+            .get_event(coalesced_id)
+            .await
+            .expect("get coalesced")
+            .expect("coalesced exists");
+        assert_eq!(coalesced.status, EventStatus::Pending);
+        let connection = Connection::open(&path).expect("direct connection");
+        let (claimed_by_run, steered_at): (Option<String>, Option<i64>) = connection
+            .query_row(
+                "SELECT claimed_by_run, steered_at FROM events WHERE id = ?1",
+                params![coalesced.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("coalesced state");
+        assert_eq!(claimed_by_run, None);
+        assert_eq!(steered_at, None);
+    }
+
+    #[tokio::test]
+    async fn expired_lease_recovery_clears_claim_and_steer_markers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, path) = open_db(&dir).await;
+        let now = 8_200_000;
+
+        handle
+            .emit_event(event_for("agent-a", Some("entity-1"), "a", 100))
+            .await
+            .expect("emit event");
+        let (claimed, _) = handle
+            .claim_session_event(
+                "agent-a".to_string(),
+                now,
+                100,
+                false,
+                "runner".to_string(),
+                1,
+            )
+            .await
+            .expect("claim session")
+            .expect("event available");
+        let connection = Connection::open(&path).expect("direct connection");
+        connection
+            .execute(
+                "UPDATE events SET steered_at = ?1 WHERE id = ?2",
+                params![now, claimed.event.id],
+            )
+            .expect("seed steered_at");
+        drop(connection);
+
+        handle
+            .peek_ready_event_for_wake("agent-a".to_string(), now + 1_000)
+            .await
+            .expect("recover expired lease");
+
+        let event = handle
+            .get_event(claimed.event.id)
+            .await
+            .expect("get recovered event")
+            .expect("event exists");
+        assert_eq!(event.status, EventStatus::Pending);
+        let connection = Connection::open(&path).expect("direct connection");
+        let (claimed_by_run, steered_at): (Option<String>, Option<i64>) = connection
+            .query_row(
+                "SELECT claimed_by_run, steered_at FROM events WHERE id = ?1",
+                params![event.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("event markers");
+        assert_eq!(claimed_by_run, None);
+        assert_eq!(steered_at, None);
+    }
+
+    #[tokio::test]
     async fn stale_run_cannot_complete_after_lease_recovery() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (handle, _path) = open_db(&dir).await;
@@ -4634,6 +5505,7 @@ mod tests {
                 90_000,
                 false,
                 "session-runner".to_string(),
+                1,
             )
             .await
             .expect("claim session event")
@@ -4649,6 +5521,7 @@ mod tests {
                 90_000,
                 false,
                 "session-runner".to_string(),
+                1,
             )
             .await
             .expect("claim session event")
@@ -4688,6 +5561,7 @@ mod tests {
                 60_000,
                 true,
                 "runner".to_string(),
+                1,
             )
             .await
             .expect("claim session event")
@@ -4716,6 +5590,7 @@ mod tests {
                 60_000,
                 true,
                 "runner".to_string(),
+                1,
             )
             .await
             .expect("claim session event")
@@ -4773,6 +5648,7 @@ mod tests {
                 60_000,
                 true,
                 "runner".to_string(),
+                1,
             )
             .await
             .expect("claim session event")
@@ -4794,6 +5670,7 @@ mod tests {
                 60_000,
                 true,
                 "runner".to_string(),
+                1,
             )
             .await
             .expect("claim session event")
@@ -4839,6 +5716,7 @@ mod tests {
                 100,
                 true,
                 "runner".to_string(),
+                1,
             )
             .await
             .expect("claim session event")
@@ -4955,6 +5833,7 @@ mod tests {
                 60_000,
                 true,
                 "runner".to_string(),
+                1,
             )
             .await
             .expect("claim session event")

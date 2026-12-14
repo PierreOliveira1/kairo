@@ -5,11 +5,14 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use kairo_core::{
-    load_all_agents, load_global_config, next_cron_epoch_ms, now_epoch_ms, utc_start_of_day_ms,
-    AgentConfig, AgentMode, AgentScheduleConfig, EventStatus, GlobalConfig, KairoPaths,
-    RunCompletion, RunStatus,
+    load_all_agents, load_global_config, next_cron_epoch_ms, next_spec_epoch_ms, now_epoch_ms,
+    parse_duration_secs, parse_timezone, utc_start_of_day_ms, AgentConfig, AgentMode,
+    AgentScheduleConfig, EventStatus, GlobalConfig, KairoPaths, RunCompletion, RunStatus,
+    ScheduleTimezone,
 };
-use kairo_db::{ClaimedEvent, ConfigScheduleSync, DbError, DbHandle, SessionAttachment};
+use kairo_db::{
+    ClaimedEvent, ConfigScheduleSync, ConfigWatcherSync, DbError, DbHandle, SessionAttachment,
+};
 use kairo_ipc::IpcServer;
 use serde_json::json;
 use tokio::sync::{watch, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
@@ -45,6 +48,7 @@ pub struct Daemon {
     ready_notify: Arc<Notify>,
     last_wake_at: Arc<Mutex<HashMap<String, i64>>>,
     in_flight_wakes: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
+    in_flight_watchers: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
 }
 
 impl Daemon {
@@ -78,6 +82,7 @@ impl Daemon {
             ready_notify: Arc::new(Notify::new()),
             last_wake_at: Arc::new(Mutex::new(HashMap::new())),
             in_flight_wakes: Arc::new(Mutex::new(HashMap::new())),
+            in_flight_watchers: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -98,6 +103,9 @@ impl Daemon {
         let offline_agents = self.offline_agents(&live_attachments);
         let mut skip_agents = paused_agents.clone();
         skip_agents.extend(offline_agents.iter().cloned());
+
+        self.renew_live_session_leases(&live_attachments).await;
+        self.dispatch_due_watchers(&skip_agents).await;
 
         self.db
             .fire_due_schedules_with_skip(now_epoch_ms(), skip_agents)
@@ -142,6 +150,7 @@ impl Daemon {
         self.wake_ready_agents(&paused_agents, &offline_agents, &live_attachments)
             .await;
         self.drain_in_flight_wakes().await;
+        self.drain_in_flight_watchers().await;
 
         Ok(executed)
     }
@@ -223,7 +232,12 @@ impl Daemon {
                     _ => (None, None),
                 };
 
+            if let Some(live) = live_attachments.as_ref() {
+                self.renew_live_session_leases(live).await;
+            }
+
             if let Some(skip_agents) = skip_agents.as_ref() {
+                self.dispatch_due_watchers(skip_agents).await;
                 if let Err(error) = self
                     .db
                     .fire_due_schedules_with_skip(now_epoch_ms(), skip_agents.clone())
@@ -322,6 +336,7 @@ impl Daemon {
             }
         }
         self.abort_in_flight_wakes().await;
+        self.abort_in_flight_watchers().await;
 
         if let Some(task) = hygiene_task.take() {
             if let Err(error) = task.await {
@@ -480,6 +495,98 @@ impl Daemon {
         }
     }
 
+    async fn renew_live_session_leases(
+        &self,
+        live_attachments: &HashMap<String, SessionAttachment>,
+    ) {
+        let now_ms = now_epoch_ms();
+        for (token, state) in self.registry.runs_needing_renewal(now_ms) {
+            let attached = live_attachments
+                .get(&state.agent_id)
+                .and_then(|attachment| attachment.session_pid)
+                .is_some();
+            if !attached {
+                continue;
+            }
+            let Some(lock_key) = state.lock_key.as_deref() else {
+                continue;
+            };
+            let new_leased_until = now_ms.saturating_add(state.lease_ms);
+            match self
+                .db
+                .renew_lease(lock_key.to_string(), state.run_id.clone(), new_leased_until)
+                .await
+            {
+                Ok(true) => {
+                    self.registry.update_leased_until(&token, new_leased_until);
+                }
+                Ok(false) => {
+                    self.registry.revoke(&token);
+                    self.registry.mark_expired(&token);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, agent_id = %state.agent_id, "failed to renew session lease");
+                }
+            }
+        }
+    }
+
+    async fn dispatch_due_watchers(&self, skip_agents: &HashSet<String>) {
+        let mut in_flight = self.in_flight_watchers.lock().await;
+        in_flight.retain(|_, handle| !handle.is_finished());
+
+        let watchers = match self.db.claim_due_watchers(now_epoch_ms(), 64).await {
+            Ok(watchers) => watchers,
+            Err(error) => {
+                tracing::warn!(%error, "failed to claim due watchers");
+                return;
+            }
+        };
+        let agents = self.agents_snapshot();
+
+        for watcher in watchers {
+            if skip_agents.contains(&watcher.agent_id) || in_flight.contains_key(&watcher.id) {
+                continue;
+            }
+            let Some(agent) = agents.get(&watcher.agent_id) else {
+                continue;
+            };
+            let timezone = parse_timezone(agent.agent.timezone.as_deref().unwrap_or("local"))
+                .unwrap_or(ScheduleTimezone::Local);
+            let db = self.db.clone();
+            let ready_notify = Arc::clone(&self.ready_notify);
+            let watcher_id = watcher.id.clone();
+            let handle = tokio::spawn(async move {
+                crate::watcher::execute_watcher_check(&db, &watcher, &timezone, &ready_notify)
+                    .await;
+            });
+            in_flight.insert(watcher_id, handle);
+        }
+    }
+
+    async fn drain_in_flight_watchers(&self) {
+        let handles = {
+            let mut guard = self.in_flight_watchers.lock().await;
+            guard.drain().map(|(_, handle)| handle).collect::<Vec<_>>()
+        };
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+
+    async fn abort_in_flight_watchers(&self) {
+        let handles = {
+            let mut guard = self.in_flight_watchers.lock().await;
+            guard.drain().map(|(_, handle)| handle).collect::<Vec<_>>()
+        };
+        for handle in &handles {
+            handle.abort();
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+
     async fn drain_in_flight_wakes(&self) {
         let handles = {
             let mut guard = self.in_flight_wakes.lock().await;
@@ -535,7 +642,15 @@ pub(crate) async fn sync_config_schedules(
     for (agent_id, agent) in agents {
         let mut schedules = Vec::with_capacity(agent.schedules.len());
         for schedule in &agent.schedules {
-            let next_run_at = next_cron_epoch_ms(&schedule.cron, now_ms).with_context(|| {
+            let spec = schedule
+                .to_spec(agent.agent.timezone.as_deref())
+                .with_context(|| {
+                    format!("build schedule '{}' of agent '{agent_id}'", schedule.id)
+                })?;
+            let spec_json = serde_json::to_string(&spec).with_context(|| {
+                format!("serialize schedule '{}' of agent '{agent_id}'", schedule.id)
+            })?;
+            let next_run_at = next_spec_epoch_ms(&spec, now_ms).with_context(|| {
                 format!(
                     "compute the next run for schedule '{}' of agent '{agent_id}'",
                     schedule.id
@@ -551,6 +666,7 @@ pub(crate) async fn sync_config_schedules(
                 id: format!("cfg:{agent_id}:{}", schedule.id),
                 entity_id: schedule.entity.clone(),
                 cron_expr: schedule.cron.clone(),
+                spec_json: Some(spec_json),
                 next_run_at,
                 event_type: schedule.event_type.clone(),
                 payload_json,
@@ -560,12 +676,39 @@ pub(crate) async fn sync_config_schedules(
         db.sync_config_schedules(agent_id.clone(), schedules, now_ms)
             .await
             .with_context(|| format!("sync config schedules for agent '{agent_id}'"))?;
+
+        let mut watchers = Vec::with_capacity(agent.watchers.len());
+        for watcher in &agent.watchers {
+            let interval_secs = parse_duration_secs(&watcher.every)
+                .with_context(|| format!("parse watcher '{}' of agent '{agent_id}'", watcher.id))?;
+            let interval_ms =
+                i64::try_from(interval_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+            watchers.push(ConfigWatcherSync {
+                id: format!("cfg:{agent_id}:{}", watcher.id),
+                cmd: watcher.cmd.clone(),
+                interval_secs,
+                mode: watcher.mode,
+                event_type: watcher.event_type.clone(),
+                entity_id: watcher.entity.clone(),
+                reason: watcher.reason.clone(),
+                active_hours: watcher.active_hours.clone(),
+                emit_initial: watcher.emit_initial,
+                next_check_at: now_ms.saturating_add(interval_ms),
+                enabled: watcher.enabled,
+            });
+        }
+        db.sync_config_watchers(agent_id.clone(), watchers)
+            .await
+            .with_context(|| format!("sync config watchers for agent '{agent_id}'"))?;
     }
 
     let active_agents: HashSet<String> = agents.keys().cloned().collect();
-    db.disable_orphan_config_schedules(active_agents)
+    db.disable_orphan_config_schedules(active_agents.clone())
         .await
         .context("disable config schedules for removed agents")?;
+    db.disable_orphan_config_watchers(active_agents)
+        .await
+        .context("disable config watchers for removed agents")?;
     Ok(())
 }
 
@@ -1279,11 +1422,104 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn sync_config_schedules_persists_organic_specs_and_watchers() {
+        use kairo_core::{AgentIdentityConfig, AgentWatcherConfig, BudgetConfig, HooksConfig};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = DbHandle::open(&dir.path().join("kairo.db"))
+            .await
+            .expect("open database");
+        let agent = AgentConfig {
+            agent: AgentIdentityConfig {
+                id: "agent-a".to_string(),
+                mode: AgentMode::Active,
+                workspace: PathBuf::from("workspaces/agent-a"),
+                skills: Vec::new(),
+                timezone: Some("utc".to_string()),
+            },
+            session: Default::default(),
+            budget: BudgetConfig::default(),
+            triage: None,
+            schedules: vec![AgentScheduleConfig {
+                id: "morning".to_string(),
+                cron: None,
+                every: None,
+                window: Some("09:00-11:30".to_string()),
+                active_hours: None,
+                days: Some("mon-fri".to_string()),
+                timezone: None,
+                event_type: "partner_checkin".to_string(),
+                entity: None,
+                reason: Some("morning".to_string()),
+                payload_json: None,
+                enabled: true,
+            }],
+            watchers: vec![AgentWatcherConfig {
+                id: "health".to_string(),
+                cmd: "check-health".to_string(),
+                every: "5m".to_string(),
+                mode: kairo_core::WatcherMode::OnChange,
+                event_type: "watcher_triggered".to_string(),
+                entity: None,
+                reason: Some("health".to_string()),
+                active_hours: None,
+                emit_initial: false,
+                enabled: true,
+            }],
+            hooks: HooksConfig::default(),
+        };
+        let agents = HashMap::from([("agent-a".to_string(), agent)]);
+
+        sync_config_schedules(&db, &agents)
+            .await
+            .expect("sync config");
+
+        let schedules = db
+            .list_schedules(Some("agent-a".to_string()), true)
+            .await
+            .expect("list schedules");
+        assert_eq!(schedules.len(), 1);
+        assert_eq!(schedules[0].id, "cfg:agent-a:morning");
+        assert!(schedules[0]
+            .spec_json
+            .as_deref()
+            .is_some_and(|raw| raw.contains("\"kind\":\"window\"")));
+        assert!(schedules[0].next_run_at > now_epoch_ms());
+
+        let watchers = db
+            .list_watchers(Some("agent-a".to_string()), true)
+            .await
+            .expect("list watchers");
+        assert_eq!(watchers.len(), 1);
+        assert_eq!(watchers[0].id, "cfg:agent-a:health");
+        assert_eq!(watchers[0].interval_secs, 300);
+
+        sync_config_schedules(&db, &HashMap::new())
+            .await
+            .expect("sync empty config");
+        let schedules = db
+            .list_schedules(Some("agent-a".to_string()), false)
+            .await
+            .expect("list scheduled");
+        assert!(!schedules[0].enabled);
+        let watchers = db
+            .list_watchers(Some("agent-a".to_string()), false)
+            .await
+            .expect("list watched");
+        assert!(!watchers[0].enabled);
+    }
+
     #[test]
     fn config_schedule_payload_merges_reason_into_objects() {
         let schedule = |payload_json: Option<&str>, reason: Option<&str>| AgentScheduleConfig {
             id: "pulse".to_string(),
-            cron: "* * * * *".to_string(),
+            cron: Some("* * * * *".to_string()),
+            every: None,
+            window: None,
+            active_hours: None,
+            days: None,
+            timezone: None,
             event_type: "timer".to_string(),
             entity: None,
             reason: reason.map(ToString::to_string),

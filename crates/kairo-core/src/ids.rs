@@ -20,6 +20,14 @@ pub fn new_schedule_id() -> String {
     prefixed("sch_")
 }
 
+pub fn new_thread_id() -> String {
+    prefixed("thr_")
+}
+
+pub fn new_watcher_id() -> String {
+    prefixed("wat_")
+}
+
 pub fn new_run_token() -> String {
     format!("rt_{}{}", Ulid::new(), Ulid::new())
 }
@@ -49,6 +57,12 @@ mod tests {
 
         let schedules: Vec<String> = (0..64).map(|_| new_schedule_id()).collect();
         assert_unique("sch_", &schedules);
+
+        let threads: Vec<String> = (0..64).map(|_| new_thread_id()).collect();
+        assert_unique("thr_", &threads);
+
+        let watchers: Vec<String> = (0..64).map(|_| new_watcher_id()).collect();
+        assert_unique("wat_", &watchers);
     }
 
     #[test]

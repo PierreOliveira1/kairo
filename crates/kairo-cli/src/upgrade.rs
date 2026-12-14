@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
@@ -58,7 +59,7 @@ pub fn normalize_version_tag(raw: &str) -> anyhow::Result<String> {
 
 pub async fn run_upgrade(check_only: bool, version: Option<String>) -> anyhow::Result<()> {
     let exe_path = std::env::current_exe().context("resolve the current kairo binary")?;
-    run_upgrade_with_endpoints(
+    let replaced = run_upgrade_with_endpoints(
         check_only,
         version,
         GITHUB_API_LATEST_URL,
@@ -67,7 +68,56 @@ pub async fn run_upgrade(check_only: bool, version: Option<String>) -> anyhow::R
         CURRENT_VERSION,
         target_triple()?,
     )
-    .await
+    .await?;
+    if let Some(canonical_exe) = replaced {
+        refresh_installed_skills(&canonical_exe).await;
+    }
+    Ok(())
+}
+
+async fn refresh_installed_skills(exe: &Path) {
+    let mut command = tokio::process::Command::new(exe);
+    command
+        .arg("install")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = match tokio::time::timeout(Duration::from_secs(15), command.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            eprintln!("warning: could not run {} install: {error}", exe.display());
+            return;
+        }
+        Err(_) => {
+            eprintln!(
+                "warning: {} install timed out after 15 seconds",
+                exe.display()
+            );
+            return;
+        }
+    };
+
+    if output.status.success() {
+        return;
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        eprintln!(
+            "warning: {} install exited with {}",
+            exe.display(),
+            output.status
+        );
+    } else {
+        eprintln!(
+            "warning: {} install exited with {}: {detail}",
+            exe.display(),
+            output.status
+        );
+    }
 }
 
 pub(crate) async fn run_upgrade_with_endpoints(
@@ -78,7 +128,7 @@ pub(crate) async fn run_upgrade_with_endpoints(
     exe_path: PathBuf,
     current_version: &str,
     target: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<PathBuf>> {
     let client = Client::builder()
         .timeout(Duration::from_secs(60))
         .user_agent(format!("kairo/{current_version}"))
@@ -114,12 +164,12 @@ pub(crate) async fn run_upgrade_with_endpoints(
 
     if !explicit_version && !is_newer_version(current_version, &tag) {
         println!("kairo v{current_version} is already up to date");
-        return Ok(());
+        return Ok(None);
     }
 
     if check_only {
         println!("update available: v{current_version} -> {tag}");
-        return Ok(());
+        return Ok(None);
     }
 
     let asset = format!("kairo-{tag}-{target}.tar.gz");
@@ -150,7 +200,7 @@ pub(crate) async fn run_upgrade_with_endpoints(
         "upgraded kairo v{current_version} -> {tag} ({})",
         canonical_exe.display()
     );
-    Ok(())
+    Ok(Some(canonical_exe))
 }
 
 fn is_newer_version(current: &str, candidate_tag: &str) -> bool {
@@ -426,7 +476,7 @@ mod tests {
         let exe = dir.path().join("kairo");
         fs::write(&exe, b"old binary").expect("write old binary");
 
-        run_upgrade_with_endpoints(
+        let replaced = run_upgrade_with_endpoints(
             true,
             None,
             &format!("{base}/latest"),
@@ -438,6 +488,7 @@ mod tests {
         .await
         .expect("check upgrade");
 
+        assert!(replaced.is_none());
         assert_eq!(fs::read(&exe).expect("read old binary"), b"old binary");
         assert_eq!(
             *requests.lock().expect("requests"),
@@ -454,7 +505,7 @@ mod tests {
         let exe = dir.path().join("kairo");
         fs::write(&exe, b"old binary").expect("write old binary");
 
-        run_upgrade_with_endpoints(
+        let replaced = run_upgrade_with_endpoints(
             false,
             None,
             &format!("{base}/latest"),
@@ -466,6 +517,7 @@ mod tests {
         .await
         .expect("up-to-date upgrade");
 
+        assert!(replaced.is_none());
         assert_eq!(fs::read(&exe).expect("read old binary"), b"old binary");
         assert_eq!(
             *requests.lock().expect("requests"),
@@ -490,7 +542,7 @@ mod tests {
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o644))
             .expect("make old binary non-executable");
 
-        run_upgrade_with_endpoints(
+        let replaced = run_upgrade_with_endpoints(
             false,
             Some("v9.9.9".to_string()),
             &format!("{base}/latest"),
@@ -502,6 +554,10 @@ mod tests {
         .await
         .expect("full upgrade");
 
+        assert_eq!(
+            replaced,
+            Some(exe.canonicalize().expect("canonical upgraded binary"))
+        );
         assert_eq!(fs::read(&exe).expect("read new binary"), b"new binary");
         assert_eq!(
             fs::metadata(&exe)

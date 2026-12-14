@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use kairo_core::KairoPaths;
@@ -9,6 +9,9 @@ const KAIRO_CLI_SKILL: &str = include_str!("../../../skills/kairo-cli-skill.md")
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallClient {
     Claude,
+    Codex,
+    Antigravity,
+    Opencode,
     Agents,
     All,
 }
@@ -44,20 +47,75 @@ fn default_targets(client: InstallClient) -> anyhow::Result<Vec<PathBuf>> {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .context("resolve HOME to install the Kairo skill")?;
+    Ok(default_targets_for_home(&home, client))
+}
 
+fn default_targets_for_home(home: &Path, client: InstallClient) -> Vec<PathBuf> {
     let claude = home.join(".claude/skills/kairo/SKILL.md");
+    let codex = home.join(".codex/skills/kairo/SKILL.md");
+    let antigravity = home.join(".gemini/config/skills/kairo/SKILL.md");
+    let opencode = home.join(".config/opencode/skills/kairo/SKILL.md");
     let agents = home.join(".agents/skills/kairo/SKILL.md");
 
-    Ok(match client {
+    match client {
         InstallClient::Claude => vec![claude],
+        InstallClient::Codex => vec![codex],
+        InstallClient::Antigravity => vec![antigravity],
+        InstallClient::Opencode => vec![opencode],
         InstallClient::Agents => vec![agents],
-        InstallClient::All => vec![claude, agents],
-    })
+        InstallClient::All => vec![claude, codex, antigravity, opencode, agents],
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn default_targets_cover_each_client_and_all_in_order() {
+        let _lock = ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let previous = std::env::var_os("HOME");
+        std::env::set_var("HOME", dir.path());
+
+        let claude = dir.path().join(".claude/skills/kairo/SKILL.md");
+        let codex = dir.path().join(".codex/skills/kairo/SKILL.md");
+        let antigravity = dir.path().join(".gemini/config/skills/kairo/SKILL.md");
+        let opencode = dir.path().join(".config/opencode/skills/kairo/SKILL.md");
+        let agents = dir.path().join(".agents/skills/kairo/SKILL.md");
+
+        assert_eq!(
+            default_targets(InstallClient::Claude).expect("claude"),
+            vec![claude.clone()]
+        );
+        assert_eq!(
+            default_targets(InstallClient::Codex).expect("codex"),
+            vec![codex.clone()]
+        );
+        assert_eq!(
+            default_targets(InstallClient::Antigravity).expect("antigravity"),
+            vec![antigravity.clone()]
+        );
+        assert_eq!(
+            default_targets(InstallClient::Opencode).expect("opencode"),
+            vec![opencode.clone()]
+        );
+        assert_eq!(
+            default_targets(InstallClient::Agents).expect("agents"),
+            vec![agents.clone()]
+        );
+        assert_eq!(
+            default_targets(InstallClient::All).expect("all"),
+            vec![claude, codex, antigravity, opencode, agents]
+        );
+
+        match previous {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+    }
 
     #[tokio::test]
     async fn install_is_idempotent_and_writes_the_skill() {

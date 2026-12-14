@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use kairo_core::{MemoryKind, RunStatus, SessionDelivery};
+use kairo_core::{
+    MemoryKind, RunStatus, SessionDelivery, ThreadPriority, ThreadStatus, WatcherMode,
+};
 
 /// Always-on autonomy kernel.
 #[derive(Debug, Parser)]
@@ -175,6 +177,29 @@ pub enum Command {
         action: AgentCommand,
     },
 
+    /// Manages persistent working threads.
+    Thread {
+        /// Agent whose session token authorizes the call.
+        #[arg(long, global = true)]
+        agent: Option<String>,
+
+        #[command(subcommand)]
+        action: ThreadCommand,
+    },
+
+    /// Manages ambient watchers.
+    Watch {
+        #[command(subcommand)]
+        action: WatchCommand,
+    },
+
+    /// Internal wake driver for OpenCode and tmux.
+    #[command(hide = true)]
+    WakeDriver {
+        #[command(subcommand)]
+        action: WakeDriverCommand,
+    },
+
     /// Queries executions.
     Runs {
         #[command(subcommand)]
@@ -250,6 +275,26 @@ pub enum AgentCommand {
         /// Keeps the agent active without an attached session.
         #[arg(long)]
         always_on: bool,
+
+        /// Organic check-in range (e.g. 45m..90m).
+        #[arg(long, value_name = "RANGE")]
+        every: Option<String>,
+
+        /// Daily proactive window (e.g. 09:00-12:00).
+        #[arg(long, value_name = "WINDOW")]
+        window: Option<String>,
+
+        /// Active hours for organic check-ins (e.g. 08:30-20:00).
+        #[arg(long = "active-hours", value_name = "WINDOW")]
+        active_hours: Option<String>,
+
+        /// Allowed days for a proactive window (e.g. mon-fri).
+        #[arg(long, value_name = "DAYS")]
+        days: Option<String>,
+
+        /// Agent timezone: local, utc, or an offset such as -03:00.
+        #[arg(long, value_name = "TZ")]
+        timezone: Option<String>,
     },
 
     /// Prints or replaces an agent role.
@@ -283,6 +328,9 @@ pub enum AgentCommand {
 #[value(rename_all = "snake_case")]
 pub enum InstallClientArg {
     Claude,
+    Codex,
+    Antigravity,
+    Opencode,
     Agents,
     All,
 }
@@ -377,7 +425,15 @@ pub enum ScheduleCommand {
         #[arg(long = "in", value_name = "DUR")]
         delay: Option<String>,
 
-        /// Cron expression (5, 6, or 7 fields, UTC).
+        /// Local time for a one-shot schedule (e.g. 14:30 or 2026-12-14 09:00).
+        #[arg(long, value_name = "TIME")]
+        at: Option<String>,
+
+        /// Local time window for a one-shot schedule (e.g. 09:00..11:30).
+        #[arg(long, value_name = "WINDOW")]
+        between: Option<String>,
+
+        /// Cron expression (5, 6, or 7 fields).
         #[arg(long)]
         cron: Option<String>,
 
@@ -399,6 +455,201 @@ pub enum ScheduleCommand {
 
     /// Lists enabled schedules.
     List,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ThreadCommand {
+    /// Opens a persistent thread.
+    Add {
+        #[arg(long)]
+        title: String,
+
+        #[arg(long, value_enum, default_value_t = ThreadPriorityArg::Normal)]
+        priority: ThreadPriorityArg,
+
+        #[arg(long)]
+        entity: Option<String>,
+
+        #[arg(long = "next-step")]
+        next_step: Option<String>,
+
+        #[arg(long)]
+        notes: Option<String>,
+    },
+
+    /// Updates a persistent thread.
+    Update {
+        id: String,
+
+        #[arg(long)]
+        title: Option<String>,
+
+        #[arg(long, value_enum)]
+        status: Option<ThreadStatusArg>,
+
+        #[arg(long, value_enum)]
+        priority: Option<ThreadPriorityArg>,
+
+        #[arg(long)]
+        entity: Option<String>,
+
+        #[arg(long = "next-step")]
+        next_step: Option<String>,
+
+        #[arg(long)]
+        notes: Option<String>,
+    },
+
+    /// Closes a persistent thread.
+    Close { id: String },
+
+    /// Lists persistent threads.
+    List {
+        /// Includes closed threads.
+        #[arg(long)]
+        all: bool,
+
+        #[arg(long, value_enum)]
+        status: Option<ThreadStatusArg>,
+
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WatchCommand {
+    /// Registers an ambient watcher.
+    Add {
+        agent: String,
+
+        #[arg(long)]
+        id: Option<String>,
+
+        #[arg(long)]
+        cmd: String,
+
+        #[arg(long)]
+        every: String,
+
+        #[arg(long, value_enum, default_value_t = WatcherModeArg::OnChange)]
+        mode: WatcherModeArg,
+
+        #[arg(long = "type", default_value = "watcher_triggered")]
+        event_type: String,
+
+        #[arg(long)]
+        entity: Option<String>,
+
+        #[arg(long)]
+        reason: Option<String>,
+
+        #[arg(long = "active-hours")]
+        active_hours: Option<String>,
+
+        #[arg(long = "emit-initial")]
+        emit_initial: bool,
+    },
+
+    /// Removes an ambient watcher.
+    Remove { id: String },
+
+    /// Lists ambient watchers.
+    List {
+        #[arg(long)]
+        agent: Option<String>,
+
+        /// Includes disabled watchers.
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WakeDriverCommand {
+    Opencode {
+        #[arg(long)]
+        session: String,
+
+        #[arg(long)]
+        agent: String,
+
+        #[arg(long = "event-type")]
+        event_type: Option<String>,
+
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
+    Tmux {
+        #[arg(long)]
+        pane: String,
+
+        #[arg(long)]
+        agent: String,
+
+        #[arg(long = "event-type")]
+        event_type: Option<String>,
+
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum ThreadStatusArg {
+    Open,
+    Waiting,
+    Blocked,
+    Done,
+}
+
+impl From<ThreadStatusArg> for ThreadStatus {
+    fn from(value: ThreadStatusArg) -> Self {
+        match value {
+            ThreadStatusArg::Open => ThreadStatus::Open,
+            ThreadStatusArg::Waiting => ThreadStatus::Waiting,
+            ThreadStatusArg::Blocked => ThreadStatus::Blocked,
+            ThreadStatusArg::Done => ThreadStatus::Done,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum ThreadPriorityArg {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+impl From<ThreadPriorityArg> for ThreadPriority {
+    fn from(value: ThreadPriorityArg) -> Self {
+        match value {
+            ThreadPriorityArg::Low => ThreadPriority::Low,
+            ThreadPriorityArg::Normal => ThreadPriority::Normal,
+            ThreadPriorityArg::High => ThreadPriority::High,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum WatcherModeArg {
+    #[default]
+    OnChange,
+    NonEmpty,
+}
+
+impl From<WatcherModeArg> for WatcherMode {
+    fn from(value: WatcherModeArg) -> Self {
+        match value {
+            WatcherModeArg::OnChange => WatcherMode::OnChange,
+            WatcherModeArg::NonEmpty => WatcherMode::NonEmpty,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]

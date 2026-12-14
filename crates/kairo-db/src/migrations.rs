@@ -142,6 +142,49 @@ CREATE TABLE IF NOT EXISTS session_attachments (
 );
 "#;
 
+const MIGRATION_VERSION_V3: i64 = 3;
+
+const SCHEMA_V3: &str = r#"
+ALTER TABLE schedules ADD COLUMN spec_json TEXT;
+
+CREATE TABLE IF NOT EXISTS threads (
+    id          TEXT PRIMARY KEY,
+    agent_id    TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    priority    TEXT NOT NULL,
+    entity_id   TEXT,
+    next_step   TEXT,
+    notes       TEXT,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_threads_agent
+    ON threads (agent_id, status, priority DESC, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS watchers (
+    id               TEXT PRIMARY KEY,
+    agent_id         TEXT NOT NULL,
+    cmd              TEXT NOT NULL,
+    interval_secs    INTEGER NOT NULL,
+    mode             TEXT NOT NULL,
+    event_type       TEXT NOT NULL,
+    entity_id        TEXT,
+    reason           TEXT,
+    active_hours     TEXT,
+    emit_initial     INTEGER NOT NULL DEFAULT 0,
+    last_hash        TEXT,
+    last_excerpt     TEXT,
+    last_checked_at  INTEGER,
+    next_check_at    INTEGER NOT NULL,
+    enabled          INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS idx_watchers_due
+    ON watchers (enabled, next_check_at);
+"#;
+
 pub fn configure_pragmas(conn: &Connection) -> Result<(), DbError> {
     conn.busy_timeout(Duration::from_millis(5000))?;
 
@@ -196,6 +239,8 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
     tx.execute_batch(SCHEMA_V2)?;
     apply_migration(&tx, MIGRATION_VERSION_V2, SCHEMA_V2)?;
 
+    apply_migration(&tx, MIGRATION_VERSION_V3, SCHEMA_V3)?;
+
     tx.commit()?;
     Ok(())
 }
@@ -216,4 +261,58 @@ fn apply_migration(tx: &Transaction<'_>, version: i64, schema: &str) -> Result<(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table_exists(conn: &Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1
+             )",
+            params![name],
+            |row| row.get(0),
+        )
+        .expect("table lookup")
+    }
+
+    #[test]
+    fn v3_preserves_v2_schedules_and_adds_threads_and_watchers() {
+        let conn = Connection::open_in_memory().expect("memory database");
+        conn.execute_batch(SCHEMA_V1).expect("v1 schema");
+        conn.execute(
+            "INSERT INTO schedules (
+                id, agent_id, entity_id, cron_expr, next_run_at, event_type,
+                payload_json, wakeup_depth, enabled, created_by_run
+             ) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, 1, 1, NULL)",
+            params!["sch_old", "agent-a", "*/5 * * * *", 1_000, "timer", "{}"],
+        )
+        .expect("legacy schedule");
+        conn.execute_batch(SCHEMA_V2).expect("v2 schema");
+
+        run_migrations(&conn).expect("migrate legacy database");
+        run_migrations(&conn).expect("migrations are idempotent");
+
+        let (cron_expr, spec_json, next_run_at): (String, Option<String>, i64) = conn
+            .query_row(
+                "SELECT cron_expr, spec_json, next_run_at FROM schedules WHERE id = 'sch_old'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("legacy schedule survives");
+        assert_eq!(cron_expr, "*/5 * * * *");
+        assert_eq!(spec_json, None);
+        assert_eq!(next_run_at, 1_000);
+
+        assert!(table_exists(&conn, "threads"));
+        assert!(table_exists(&conn, "watchers"));
+        let version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .expect("latest migration");
+        assert_eq!(version, MIGRATION_VERSION_V3);
+    }
 }

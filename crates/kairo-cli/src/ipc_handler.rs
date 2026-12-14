@@ -3,10 +3,13 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use kairo_core::{
-    next_cron_epoch_ms, now_epoch_ms, utc_start_of_day_ms, AgentConfig, AgentMode, EventStatus,
-    KairoPaths, RunCompletion, RunStatus,
+    next_cron_epoch_ms, next_spec_epoch_ms, now_epoch_ms, utc_start_of_day_ms, AgentConfig,
+    AgentMode, EventStatus, KairoPaths, RunCompletion, RunStatus, ScheduleSpec, ThreadStatus,
 };
-use kairo_db::{ClaimedEvent, DbError, DbHandle, NewMemory, NewSchedule, SessionAttachment};
+use kairo_db::{
+    ClaimedEvent, DbError, DbHandle, NewMemory, NewSchedule, NewThread, SessionAttachment,
+    ThreadUpdate,
+};
 use kairo_ipc::{IpcFuture, IpcHandler, IpcRequest, IpcResponse, MAX_WAIT_SECS};
 use serde_json::json;
 use tokio::sync::{watch, Notify};
@@ -102,6 +105,21 @@ impl ActiveRunRegistry {
         } else {
             false
         }
+    }
+
+    pub fn runs_needing_renewal(&self, now_ms: i64) -> Vec<(String, ActiveRunState)> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .iter()
+            .filter(|(_, state)| {
+                state.leased_until > now_ms
+                    && state.leased_until.saturating_sub(now_ms) <= state.lease_ms / 2
+            })
+            .map(|(token, state)| (token.clone(), state.clone()))
+            .collect()
     }
 
     pub fn has_active_session_for_agent(&self, agent_id: &str, now_ms: i64) -> bool {
@@ -302,6 +320,7 @@ impl HandlerContext {
                 run_token,
                 delay_secs,
                 cron_expr,
+                spec_json,
                 entity_id,
                 event_type,
                 reason,
@@ -323,30 +342,58 @@ impl HandlerContext {
                     );
                 }
 
+                let provided = usize::from(delay_secs.is_some())
+                    + usize::from(cron_expr.is_some())
+                    + usize::from(spec_json.is_some());
+                if provided != 1 {
+                    return IpcResponse::err(
+                        "invalid_schedule",
+                        "provide exactly one of delay_secs (> 0), cron_expr, or spec_json",
+                    );
+                }
+
                 let now_ms = now_epoch_ms();
-                let (next_run_at, cron_expr) = match (delay_secs, cron_expr) {
-                    (Some(delay), None) if delay > 0 => {
+                let (next_run_at, cron_expr, spec_json) = match (delay_secs, cron_expr, spec_json) {
+                    (Some(delay), None, None) if delay > 0 => {
                         let Some(next_run_at) = delay_to_epoch_ms(delay, now_ms) else {
                             return IpcResponse::err(
                                 "invalid_delay",
                                 "delay exceeds the timestamp limit",
                             );
                         };
-                        (next_run_at, None)
+                        (next_run_at, None, None)
                     }
-                    (None, Some(expr)) if !expr.trim().is_empty() => {
+                    (None, Some(expr), None) if !expr.trim().is_empty() => {
                         let next_run_at = match next_cron_epoch_ms(&expr, now_ms) {
                             Ok(next_run_at) => next_run_at,
                             Err(error) => {
                                 return IpcResponse::err("invalid_cron", error.to_string());
                             }
                         };
-                        (next_run_at, Some(expr))
+                        (next_run_at, Some(expr), None)
+                    }
+                    (None, None, Some(raw)) => {
+                        let spec: ScheduleSpec = match serde_json::from_str(&raw) {
+                            Ok(spec) => spec,
+                            Err(error) => {
+                                return IpcResponse::err(
+                                    "invalid_spec",
+                                    format!("invalid schedule spec: {error}"),
+                                );
+                            }
+                        };
+                        let next_run_at = match next_spec_epoch_ms(&spec, now_ms) {
+                            Ok(next_run_at) => next_run_at,
+                            Err(error) => {
+                                return IpcResponse::err("invalid_spec", error.to_string());
+                            }
+                        };
+                        (next_run_at, None, Some(raw))
                     }
                     _ => {
                         return IpcResponse::err(
                             "invalid_schedule",
-                            "provide exactly one of delay_secs (> 0) or cron_expr",
+                            "provide exactly one of delay_secs (> 0), cron_expr, or spec_json",
                         );
                     }
                 };
@@ -362,6 +409,7 @@ impl HandlerContext {
                     agent_id: state.agent_id,
                     entity_id,
                     cron_expr,
+                    spec_json,
                     next_run_at,
                     event_type,
                     payload_json,
@@ -410,6 +458,132 @@ impl HandlerContext {
 
                 match self.db.list_schedules(Some(state.agent_id), true).await {
                     Ok(schedules) => IpcResponse::ok(json!({"schedules": schedules})),
+                    Err(error) => db_error(error),
+                }
+            }
+            IpcRequest::ThreadAdd {
+                run_token,
+                title,
+                priority,
+                entity_id,
+                next_step,
+                notes,
+            } => {
+                let state = match authorize_run(self, &run_token).await {
+                    Ok(state) => state,
+                    Err(response) => return response,
+                };
+                if title.trim().is_empty() {
+                    return IpcResponse::err("invalid_title", "title is empty");
+                }
+
+                let thread = NewThread {
+                    agent_id: state.agent_id,
+                    title,
+                    priority,
+                    entity_id: entity_id.or(state.entity_id),
+                    next_step,
+                    notes,
+                    now_ms: now_epoch_ms(),
+                };
+
+                match self.db.add_thread(thread).await {
+                    Ok(id) => IpcResponse::ok(json!({"id": id})),
+                    Err(error) => db_error(error),
+                }
+            }
+            IpcRequest::ThreadUpdate {
+                run_token,
+                thread_id,
+                title,
+                status,
+                priority,
+                entity_id,
+                next_step,
+                notes,
+            } => {
+                let state = match authorize_run(self, &run_token).await {
+                    Ok(state) => state,
+                    Err(response) => return response,
+                };
+
+                let update = ThreadUpdate {
+                    agent_id: state.agent_id,
+                    id: thread_id.clone(),
+                    title,
+                    status,
+                    priority,
+                    entity_id,
+                    next_step,
+                    notes,
+                    now_ms: now_epoch_ms(),
+                };
+
+                match self.db.update_thread(update).await {
+                    Ok(true) => IpcResponse::ok(json!({"id": thread_id, "updated": true})),
+                    Ok(false) => {
+                        IpcResponse::err("not_found", format!("thread '{thread_id}' not found"))
+                    }
+                    Err(error) => db_error(error),
+                }
+            }
+            IpcRequest::ThreadClose {
+                run_token,
+                thread_id,
+            } => {
+                let state = match authorize_run(self, &run_token).await {
+                    Ok(state) => state,
+                    Err(response) => return response,
+                };
+
+                match self
+                    .db
+                    .close_thread(state.agent_id, thread_id.clone(), now_epoch_ms())
+                    .await
+                {
+                    Ok(true) => IpcResponse::ok(json!({"id": thread_id, "closed": true})),
+                    Ok(false) => IpcResponse::err(
+                        "not_found",
+                        format!("thread '{thread_id}' not found or already closed"),
+                    ),
+                    Err(error) => db_error(error),
+                }
+            }
+            IpcRequest::ThreadList {
+                run_token,
+                status,
+                limit,
+            } => {
+                let state = match authorize_run(self, &run_token).await {
+                    Ok(state) => state,
+                    Err(response) => return response,
+                };
+                let limit = limit.clamp(1, 100);
+
+                match self
+                    .db
+                    .list_threads(Some(state.agent_id), status, limit)
+                    .await
+                {
+                    Ok(threads) => IpcResponse::ok(json!({"threads": threads})),
+                    Err(error) => db_error(error),
+                }
+            }
+            IpcRequest::WatchList {
+                run_token,
+                only_enabled,
+            } => {
+                let state = match authorize_run(self, &run_token).await {
+                    Ok(state) => state,
+                    Err(response) => return response,
+                };
+
+                match self
+                    .db
+                    .list_watchers(Some(state.agent_id), only_enabled)
+                    .await
+                {
+                    Ok(watchers) => IpcResponse::ok(json!({"watchers": watchers})),
                     Err(error) => db_error(error),
                 }
             }
@@ -608,8 +782,43 @@ impl HandlerContext {
                             Vec::new()
                         }
                     };
-                    let prompt =
-                        prompt::build_run_prompt(&self.paths, &agent, &claimed.event, &memories);
+                    let open_threads =
+                        match self.db.list_threads(Some(agent_id.clone()), None, 50).await {
+                            Ok(threads) => threads
+                                .into_iter()
+                                .filter(|thread| thread.status != ThreadStatus::Done)
+                                .take(20)
+                                .collect(),
+                            Err(error) => {
+                                tracing::warn!(%error, agent_id, "failed to load open threads");
+                                Vec::new()
+                            }
+                        };
+                    let active_watchers =
+                        match self.db.list_watchers(Some(agent_id.clone()), true).await {
+                            Ok(watchers) => watchers,
+                            Err(error) => {
+                                tracing::warn!(%error, agent_id, "failed to load active watchers");
+                                Vec::new()
+                            }
+                        };
+                    let active_schedules =
+                        match self.db.list_schedules(Some(agent_id.clone()), true).await {
+                            Ok(schedules) => schedules,
+                            Err(error) => {
+                                tracing::warn!(%error, agent_id, "failed to load active schedules");
+                                Vec::new()
+                            }
+                        };
+                    let prompt = prompt::build_run_prompt(
+                        &self.paths,
+                        &agent,
+                        &claimed.event,
+                        &memories,
+                        &open_threads,
+                        &active_watchers,
+                        &active_schedules,
+                    );
                     let run_token = kairo_core::new_run_token();
                     self.registry.register(
                         run_token.clone(),
@@ -1169,6 +1378,21 @@ mod tests {
         assert_eq!(revoked.run_id, "run_1");
         assert!(registry.get("rt_1").is_none());
         assert!(registry.revoke("rt_1").is_none());
+    }
+
+    #[test]
+    fn registry_reports_only_runs_in_the_renewal_window() {
+        let registry = ActiveRunRegistry::default();
+        let mut active = state();
+        active.lease_ms = 1_000;
+        active.leased_until = 1_100;
+        registry.register("rt_active".to_string(), active);
+
+        assert!(registry.runs_needing_renewal(100).is_empty());
+        let renewals = registry.runs_needing_renewal(600);
+        assert_eq!(renewals.len(), 1);
+        assert_eq!(renewals[0].0, "rt_active");
+        assert!(registry.runs_needing_renewal(1_100).is_empty());
     }
 
     #[test]

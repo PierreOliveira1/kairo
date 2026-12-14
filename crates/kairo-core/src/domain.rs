@@ -91,6 +91,36 @@ string_enum! {
     }
 }
 
+string_enum! {
+    #[derive(Default)]
+    ThreadStatus {
+        #[default]
+        Open => "open",
+        Waiting => "waiting",
+        Blocked => "blocked",
+        Done => "done",
+    }
+}
+
+string_enum! {
+    #[derive(Default)]
+    ThreadPriority {
+        Low => "low",
+        #[default]
+        Normal => "normal",
+        High => "high",
+    }
+}
+
+string_enum! {
+    #[derive(Default)]
+    WatcherMode {
+        #[default]
+        OnChange => "on_change",
+        NonEmpty => "non_empty",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventRecord {
     pub id: String,
@@ -178,12 +208,47 @@ pub struct ScheduleRecord {
     pub agent_id: String,
     pub entity_id: Option<String>,
     pub cron_expr: Option<String>,
+    #[serde(default)]
+    pub spec_json: Option<String>,
     pub next_run_at: i64,
     pub event_type: String,
     pub payload_json: String,
     pub wakeup_depth: i64,
     pub enabled: bool,
     pub created_by_run: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadRecord {
+    pub id: String,
+    pub agent_id: String,
+    pub title: String,
+    pub status: ThreadStatus,
+    pub priority: ThreadPriority,
+    pub entity_id: Option<String>,
+    pub next_step: Option<String>,
+    pub notes: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WatcherRecord {
+    pub id: String,
+    pub agent_id: String,
+    pub cmd: String,
+    pub interval_secs: u64,
+    pub mode: WatcherMode,
+    pub event_type: String,
+    pub entity_id: Option<String>,
+    pub reason: Option<String>,
+    pub active_hours: Option<String>,
+    pub emit_initial: bool,
+    pub last_hash: Option<String>,
+    pub last_excerpt: Option<String>,
+    pub last_checked_at: Option<i64>,
+    pub next_check_at: i64,
+    pub enabled: bool,
 }
 
 pub fn now_epoch_ms() -> i64 {
@@ -219,11 +284,30 @@ mod tests {
             "lesson".parse::<MemoryKind>().expect("memory kind"),
             MemoryKind::Lesson
         );
+        assert_eq!(
+            "waiting".parse::<ThreadStatus>().expect("thread status"),
+            ThreadStatus::Waiting
+        );
+        assert_eq!(
+            "high".parse::<ThreadPriority>().expect("thread priority"),
+            ThreadPriority::High
+        );
+        assert_eq!(
+            "non_empty".parse::<WatcherMode>().expect("watcher mode"),
+            WatcherMode::NonEmpty
+        );
     }
 
     #[test]
     fn agent_mode_defaults_to_active() {
         assert_eq!(AgentMode::default(), AgentMode::Active);
+    }
+
+    #[test]
+    fn new_enums_have_expected_defaults() {
+        assert_eq!(ThreadStatus::default(), ThreadStatus::Open);
+        assert_eq!(ThreadPriority::default(), ThreadPriority::Normal);
+        assert_eq!(WatcherMode::default(), WatcherMode::OnChange);
     }
 
     #[test]

@@ -5,9 +5,10 @@ use std::str::FromStr;
 use std::thread;
 
 use kairo_core::{
-    new_event_id, new_memory_id, new_run_id, new_schedule_id, next_cron_epoch_ms, now_epoch_ms,
-    AgentMode, EventRecord, EventStatus, MemoryKind, MemoryRecord, NewEvent, RunCompletion,
-    RunRecord, RunStage, RunStatus, ScheduleRecord,
+    new_event_id, new_memory_id, new_run_id, new_schedule_id, new_thread_id, new_watcher_id,
+    next_schedule_epoch_ms_after_occurrence, now_epoch_ms, AgentMode, EventRecord, EventStatus,
+    MemoryKind, MemoryRecord, NewEvent, RunCompletion, RunRecord, RunStage, RunStatus,
+    ScheduleRecord, ThreadPriority, ThreadRecord, ThreadStatus, WatcherMode, WatcherRecord,
 };
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, Value as SqlValue, ValueRef};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
@@ -36,8 +37,15 @@ const MEMORY_COLUMNS_QUALIFIED: &str = "memories.id, memories.agent_id, memories
                                         memories.source_run_id, memories.expires_at, \
                                         memories.archived, memories.created_at, memories.updated_at";
 
-const SCHEDULE_COLUMNS: &str = "id, agent_id, entity_id, cron_expr, next_run_at, event_type, \
-                                payload_json, wakeup_depth, enabled, created_by_run";
+const SCHEDULE_COLUMNS: &str = "id, agent_id, entity_id, cron_expr, spec_json, next_run_at, \
+                                event_type, payload_json, wakeup_depth, enabled, created_by_run";
+
+const THREAD_COLUMNS: &str = "id, agent_id, title, status, priority, entity_id, next_step, \
+                              notes, created_at, updated_at";
+
+const WATCHER_COLUMNS: &str = "id, agent_id, cmd, interval_secs, mode, event_type, entity_id, \
+                               reason, active_hours, emit_initial, last_hash, last_excerpt, \
+                               last_checked_at, next_check_at, enabled";
 
 const UNLOCKED_EVENT_FILTER: &str = "NOT EXISTS (
     SELECT 1 FROM entity_locks
@@ -76,6 +84,7 @@ pub struct NewSchedule {
     pub agent_id: String,
     pub entity_id: Option<String>,
     pub cron_expr: Option<String>,
+    pub spec_json: Option<String>,
     pub next_run_at: i64,
     pub event_type: String,
     pub payload_json: String,
@@ -87,11 +96,75 @@ pub struct NewSchedule {
 pub struct ConfigScheduleSync {
     pub id: String,
     pub entity_id: Option<String>,
-    pub cron_expr: String,
+    pub cron_expr: Option<String>,
+    pub spec_json: Option<String>,
     pub next_run_at: i64,
     pub event_type: String,
     pub payload_json: String,
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewThread {
+    pub agent_id: String,
+    pub title: String,
+    pub priority: ThreadPriority,
+    pub entity_id: Option<String>,
+    pub next_step: Option<String>,
+    pub notes: Option<String>,
+    pub now_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadUpdate {
+    pub agent_id: String,
+    pub id: String,
+    pub title: Option<String>,
+    pub status: Option<ThreadStatus>,
+    pub priority: Option<ThreadPriority>,
+    pub entity_id: Option<String>,
+    pub next_step: Option<String>,
+    pub notes: Option<String>,
+    pub now_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewWatcher {
+    pub id: Option<String>,
+    pub agent_id: String,
+    pub cmd: String,
+    pub interval_secs: u64,
+    pub mode: WatcherMode,
+    pub event_type: String,
+    pub entity_id: Option<String>,
+    pub reason: Option<String>,
+    pub active_hours: Option<String>,
+    pub emit_initial: bool,
+    pub next_check_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigWatcherSync {
+    pub id: String,
+    pub cmd: String,
+    pub interval_secs: u64,
+    pub mode: WatcherMode,
+    pub event_type: String,
+    pub entity_id: Option<String>,
+    pub reason: Option<String>,
+    pub active_hours: Option<String>,
+    pub emit_initial: bool,
+    pub next_check_at: i64,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatcherCheck {
+    pub id: String,
+    pub checked_at: i64,
+    pub next_check_at: i64,
+    pub last_hash: Option<String>,
+    pub last_excerpt: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -631,6 +704,132 @@ impl DbHandle {
         .await
     }
 
+    pub async fn add_thread(&self, thread: NewThread) -> Result<String, DbError> {
+        self.request(|reply| DbCommand::AddThread { thread, reply })
+            .await
+    }
+
+    pub async fn update_thread(&self, update: ThreadUpdate) -> Result<bool, DbError> {
+        self.request(|reply| DbCommand::UpdateThread { update, reply })
+            .await
+    }
+
+    pub async fn close_thread(
+        &self,
+        agent_id: String,
+        thread_id: String,
+        now_ms: i64,
+    ) -> Result<bool, DbError> {
+        self.request(|reply| DbCommand::CloseThread {
+            agent_id,
+            thread_id,
+            now_ms,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn get_thread(
+        &self,
+        agent_id: String,
+        thread_id: String,
+    ) -> Result<Option<ThreadRecord>, DbError> {
+        self.request(|reply| DbCommand::GetThread {
+            agent_id,
+            thread_id,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn list_threads(
+        &self,
+        agent_id: Option<String>,
+        status: Option<ThreadStatus>,
+        limit: usize,
+    ) -> Result<Vec<ThreadRecord>, DbError> {
+        self.request(|reply| DbCommand::ListThreads {
+            agent_id,
+            status,
+            limit,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn add_watcher(&self, watcher: NewWatcher) -> Result<String, DbError> {
+        self.request(|reply| DbCommand::AddWatcher { watcher, reply })
+            .await
+    }
+
+    pub async fn remove_watcher(
+        &self,
+        agent_id: String,
+        watcher_id: String,
+    ) -> Result<bool, DbError> {
+        self.request(|reply| DbCommand::RemoveWatcher {
+            agent_id,
+            watcher_id,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn list_watchers(
+        &self,
+        agent_id: Option<String>,
+        only_enabled: bool,
+    ) -> Result<Vec<WatcherRecord>, DbError> {
+        self.request(|reply| DbCommand::ListWatchers {
+            agent_id,
+            only_enabled,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn claim_due_watchers(
+        &self,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<WatcherRecord>, DbError> {
+        self.request(|reply| DbCommand::ClaimDueWatchers {
+            now_ms,
+            limit,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn record_watcher_check(&self, check: WatcherCheck) -> Result<bool, DbError> {
+        self.request(|reply| DbCommand::RecordWatcherCheck { check, reply })
+            .await
+    }
+
+    pub async fn sync_config_watchers(
+        &self,
+        agent_id: String,
+        watchers: Vec<ConfigWatcherSync>,
+    ) -> Result<usize, DbError> {
+        self.request(|reply| DbCommand::SyncConfigWatchers {
+            agent_id,
+            watchers,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn disable_orphan_config_watchers(
+        &self,
+        active_agents: HashSet<String>,
+    ) -> Result<usize, DbError> {
+        self.request(|reply| DbCommand::DisableOrphanConfigWatchers {
+            active_agents,
+            reply,
+        })
+        .await
+    }
+
     pub async fn get_run(&self, id: String) -> Result<Option<RunRecord>, DbError> {
         self.request(|reply| DbCommand::GetRun { id, reply }).await
     }
@@ -847,6 +1046,63 @@ enum DbCommand {
     FireDueSchedules {
         now_ms: i64,
         skip_agents: HashSet<String>,
+        reply: oneshot::Sender<Result<usize, DbError>>,
+    },
+    AddThread {
+        thread: NewThread,
+        reply: oneshot::Sender<Result<String, DbError>>,
+    },
+    UpdateThread {
+        update: ThreadUpdate,
+        reply: oneshot::Sender<Result<bool, DbError>>,
+    },
+    CloseThread {
+        agent_id: String,
+        thread_id: String,
+        now_ms: i64,
+        reply: oneshot::Sender<Result<bool, DbError>>,
+    },
+    GetThread {
+        agent_id: String,
+        thread_id: String,
+        reply: oneshot::Sender<Result<Option<ThreadRecord>, DbError>>,
+    },
+    ListThreads {
+        agent_id: Option<String>,
+        status: Option<ThreadStatus>,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<ThreadRecord>, DbError>>,
+    },
+    AddWatcher {
+        watcher: NewWatcher,
+        reply: oneshot::Sender<Result<String, DbError>>,
+    },
+    RemoveWatcher {
+        agent_id: String,
+        watcher_id: String,
+        reply: oneshot::Sender<Result<bool, DbError>>,
+    },
+    ListWatchers {
+        agent_id: Option<String>,
+        only_enabled: bool,
+        reply: oneshot::Sender<Result<Vec<WatcherRecord>, DbError>>,
+    },
+    ClaimDueWatchers {
+        now_ms: i64,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<WatcherRecord>, DbError>>,
+    },
+    RecordWatcherCheck {
+        check: WatcherCheck,
+        reply: oneshot::Sender<Result<bool, DbError>>,
+    },
+    SyncConfigWatchers {
+        agent_id: String,
+        watchers: Vec<ConfigWatcherSync>,
+        reply: oneshot::Sender<Result<usize, DbError>>,
+    },
+    DisableOrphanConfigWatchers {
+        active_agents: HashSet<String>,
         reply: oneshot::Sender<Result<usize, DbError>>,
     },
     GetRun {
@@ -1182,6 +1438,86 @@ fn writer_loop(mut connection: Connection, mut rx: mpsc::Receiver<DbCommand>) {
                 reply,
             } => {
                 let result = fire_due_schedules_sync(&mut connection, now_ms, &skip_agents);
+                let _ = reply.send(result);
+            }
+            DbCommand::AddThread { thread, reply } => {
+                let _ = reply.send(add_thread_sync(&connection, &thread));
+            }
+            DbCommand::UpdateThread { update, reply } => {
+                let _ = reply.send(update_thread_sync(&connection, &update));
+            }
+            DbCommand::CloseThread {
+                agent_id,
+                thread_id,
+                now_ms,
+                reply,
+            } => {
+                let _ = reply.send(close_thread_sync(
+                    &connection,
+                    &agent_id,
+                    &thread_id,
+                    now_ms,
+                ));
+            }
+            DbCommand::GetThread {
+                agent_id,
+                thread_id,
+                reply,
+            } => {
+                let _ = reply.send(get_thread_sync(&connection, &agent_id, &thread_id));
+            }
+            DbCommand::ListThreads {
+                agent_id,
+                status,
+                limit,
+                reply,
+            } => {
+                let result = list_threads_sync(&connection, agent_id.as_deref(), status, limit);
+                let _ = reply.send(result);
+            }
+            DbCommand::AddWatcher { watcher, reply } => {
+                let _ = reply.send(add_watcher_sync(&connection, &watcher));
+            }
+            DbCommand::RemoveWatcher {
+                agent_id,
+                watcher_id,
+                reply,
+            } => {
+                let result = remove_watcher_sync(&connection, &agent_id, &watcher_id);
+                let _ = reply.send(result);
+            }
+            DbCommand::ListWatchers {
+                agent_id,
+                only_enabled,
+                reply,
+            } => {
+                let result = list_watchers_sync(&connection, agent_id.as_deref(), only_enabled);
+                let _ = reply.send(result);
+            }
+            DbCommand::ClaimDueWatchers {
+                now_ms,
+                limit,
+                reply,
+            } => {
+                let result = claim_due_watchers_sync(&mut connection, now_ms, limit);
+                let _ = reply.send(result);
+            }
+            DbCommand::RecordWatcherCheck { check, reply } => {
+                let _ = reply.send(record_watcher_check_sync(&connection, &check));
+            }
+            DbCommand::SyncConfigWatchers {
+                agent_id,
+                watchers,
+                reply,
+            } => {
+                let result = sync_config_watchers_sync(&mut connection, &agent_id, &watchers);
+                let _ = reply.send(result);
+            }
+            DbCommand::DisableOrphanConfigWatchers {
+                active_agents,
+                reply,
+            } => {
+                let result = disable_orphan_config_watchers_sync(&mut connection, &active_agents);
                 let _ = reply.send(result);
             }
             DbCommand::GetRun { id, reply } => {
@@ -2252,14 +2588,15 @@ fn add_schedule_sync(connection: &Connection, schedule: &NewSchedule) -> Result<
     let id = new_schedule_id();
     connection.execute(
         "INSERT INTO schedules (
-            id, agent_id, entity_id, cron_expr, next_run_at, event_type,
+            id, agent_id, entity_id, cron_expr, spec_json, next_run_at, event_type,
             payload_json, wakeup_depth, enabled, created_by_run
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10)",
         params![
             id,
             schedule.agent_id,
             schedule.entity_id,
             schedule.cron_expr,
+            schedule.spec_json,
             schedule.next_run_at,
             schedule.event_type,
             schedule.payload_json,
@@ -2282,17 +2619,18 @@ fn sync_config_schedules_sync(
     for schedule in schedules {
         current_ids.push(schedule.id.as_str());
 
-        let existing: Option<(Option<String>, bool, i64)> = tx
+        let existing: Option<(Option<String>, Option<String>, bool, i64)> = tx
             .query_row(
-                "SELECT cron_expr, enabled, next_run_at FROM schedules WHERE id = ?1",
+                "SELECT cron_expr, spec_json, enabled, next_run_at FROM schedules WHERE id = ?1",
                 params![schedule.id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
 
         let next_run_at = match &existing {
-            Some((existing_cron, existing_enabled, existing_next_run_at))
-                if existing_cron.as_deref() == Some(schedule.cron_expr.as_str())
+            Some((existing_cron, existing_spec, existing_enabled, existing_next_run_at))
+                if *existing_cron == schedule.cron_expr
+                    && *existing_spec == schedule.spec_json
                     && *existing_enabled
                     && schedule.enabled =>
             {
@@ -2304,13 +2642,14 @@ fn sync_config_schedules_sync(
         if existing.is_some() {
             tx.execute(
                 "UPDATE schedules
-                 SET entity_id = ?2, cron_expr = ?3, next_run_at = ?4, event_type = ?5,
-                     payload_json = ?6, wakeup_depth = 0, enabled = ?7
+                 SET entity_id = ?2, cron_expr = ?3, spec_json = ?4, next_run_at = ?5,
+                     event_type = ?6, payload_json = ?7, wakeup_depth = 0, enabled = ?8
                  WHERE id = ?1",
                 params![
                     schedule.id,
                     schedule.entity_id,
                     schedule.cron_expr,
+                    schedule.spec_json,
                     next_run_at,
                     schedule.event_type,
                     schedule.payload_json,
@@ -2320,14 +2659,15 @@ fn sync_config_schedules_sync(
         } else {
             tx.execute(
                 "INSERT INTO schedules (
-                    id, agent_id, entity_id, cron_expr, next_run_at, event_type,
+                    id, agent_id, entity_id, cron_expr, spec_json, next_run_at, event_type,
                     payload_json, wakeup_depth, enabled, created_by_run
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, NULL)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, NULL)",
                 params![
                     schedule.id,
                     agent_id,
                     schedule.entity_id,
                     schedule.cron_expr,
+                    schedule.spec_json,
                     next_run_at,
                     schedule.event_type,
                     schedule.payload_json,
@@ -2449,22 +2789,42 @@ fn fire_due_schedules_sync(
     let mut fired = 0;
     for schedule in due {
         if skip_agents.contains(&schedule.agent_id) {
-            if let Some(expr) = schedule.cron_expr.as_deref() {
-                match next_cron_epoch_ms(expr, now_ms) {
-                    Ok(next) => {
-                        tx.execute(
-                            "UPDATE schedules SET next_run_at = ?2 WHERE id = ?1",
-                            params![schedule.id, next],
-                        )?;
-                    }
-                    Err(_) => {
-                        tx.execute(
-                            "UPDATE schedules SET enabled = 0 WHERE id = ?1",
-                            params![schedule.id],
-                        )?;
-                    }
+            if schedule.cron_expr.is_none() && schedule.spec_json.is_none() {
+                continue;
+            }
+            match next_schedule_epoch_ms_after_occurrence(
+                schedule.cron_expr.as_deref(),
+                schedule.spec_json.as_deref(),
+                now_ms,
+                schedule.next_run_at,
+            ) {
+                Ok(next) => {
+                    tx.execute(
+                        "UPDATE schedules SET next_run_at = ?2 WHERE id = ?1",
+                        params![schedule.id, next],
+                    )?;
+                }
+                Err(_) => {
+                    tx.execute(
+                        "UPDATE schedules SET enabled = 0 WHERE id = ?1",
+                        params![schedule.id],
+                    )?;
                 }
             }
+            continue;
+        }
+
+        let next_run = next_schedule_epoch_ms_after_occurrence(
+            schedule.cron_expr.as_deref(),
+            schedule.spec_json.as_deref(),
+            now_ms,
+            schedule.next_run_at,
+        );
+        if next_run.is_err() && (schedule.cron_expr.is_some() || schedule.spec_json.is_some()) {
+            tx.execute(
+                "UPDATE schedules SET enabled = 0 WHERE id = ?1",
+                params![schedule.id],
+            )?;
             continue;
         }
 
@@ -2490,22 +2850,14 @@ fn fire_due_schedules_sync(
             fired += 1;
         }
 
-        match schedule.cron_expr.as_deref() {
-            Some(expr) => match next_cron_epoch_ms(expr, now_ms) {
-                Ok(next) => {
-                    tx.execute(
-                        "UPDATE schedules SET next_run_at = ?2 WHERE id = ?1",
-                        params![schedule.id, next],
-                    )?;
-                }
-                Err(_) => {
-                    tx.execute(
-                        "UPDATE schedules SET enabled = 0 WHERE id = ?1",
-                        params![schedule.id],
-                    )?;
-                }
-            },
-            None => {
+        match next_run {
+            Ok(next) => {
+                tx.execute(
+                    "UPDATE schedules SET next_run_at = ?2 WHERE id = ?1",
+                    params![schedule.id, next],
+                )?;
+            }
+            Err(_) => {
                 tx.execute(
                     "UPDATE schedules SET enabled = 0 WHERE id = ?1",
                     params![schedule.id],
@@ -2516,6 +2868,462 @@ fn fire_due_schedules_sync(
 
     tx.commit()?;
     Ok(fired)
+}
+
+fn normalize_text(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn optional_text_value(value: Option<&str>) -> SqlValue {
+    match normalize_text(value) {
+        Some(text) => SqlValue::Text(text.to_string()),
+        None => SqlValue::Null,
+    }
+}
+
+fn add_thread_sync(connection: &Connection, thread: &NewThread) -> Result<String, DbError> {
+    let title = thread.title.trim();
+    if title.is_empty() {
+        return Err(DbError::InvalidData(
+            "thread title must not be empty".to_string(),
+        ));
+    }
+
+    let id = new_thread_id();
+    connection.execute(
+        "INSERT INTO threads (
+            id, agent_id, title, status, priority, entity_id, next_step, notes,
+            created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+        params![
+            id,
+            thread.agent_id,
+            title,
+            ThreadStatus::Open.as_str(),
+            thread.priority.as_str(),
+            normalize_text(thread.entity_id.as_deref()),
+            normalize_text(thread.next_step.as_deref()),
+            normalize_text(thread.notes.as_deref()),
+            thread.now_ms,
+        ],
+    )?;
+    Ok(id)
+}
+
+fn update_thread_sync(connection: &Connection, update: &ThreadUpdate) -> Result<bool, DbError> {
+    let mut sets = Vec::new();
+    let mut values: Vec<SqlValue> = Vec::new();
+
+    if let Some(title) = update.title.as_deref() {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(DbError::InvalidData(
+                "thread title must not be empty".to_string(),
+            ));
+        }
+        values.push(SqlValue::Text(title.to_string()));
+        sets.push(format!("title = ?{}", values.len()));
+    }
+
+    if let Some(status) = update.status {
+        values.push(SqlValue::Text(status.as_str().to_string()));
+        sets.push(format!("status = ?{}", values.len()));
+    }
+
+    if let Some(priority) = update.priority {
+        values.push(SqlValue::Text(priority.as_str().to_string()));
+        sets.push(format!("priority = ?{}", values.len()));
+    }
+
+    if let Some(entity_id) = update.entity_id.as_deref() {
+        values.push(optional_text_value(Some(entity_id)));
+        sets.push(format!("entity_id = ?{}", values.len()));
+    }
+
+    if let Some(next_step) = update.next_step.as_deref() {
+        values.push(optional_text_value(Some(next_step)));
+        sets.push(format!("next_step = ?{}", values.len()));
+    }
+
+    if let Some(notes) = update.notes.as_deref() {
+        values.push(optional_text_value(Some(notes)));
+        sets.push(format!("notes = ?{}", values.len()));
+    }
+
+    values.push(SqlValue::Integer(update.now_ms));
+    sets.push(format!("updated_at = ?{}", values.len()));
+
+    values.push(SqlValue::Text(update.id.clone()));
+    let id_index = values.len();
+    values.push(SqlValue::Text(update.agent_id.clone()));
+    let agent_index = values.len();
+
+    let sql = format!(
+        "UPDATE threads SET {} WHERE id = ?{} AND agent_id = ?{}",
+        sets.join(", "),
+        id_index,
+        agent_index
+    );
+    let updated = connection.execute(&sql, rusqlite::params_from_iter(values))?;
+    Ok(updated > 0)
+}
+
+fn close_thread_sync(
+    connection: &Connection,
+    agent_id: &str,
+    thread_id: &str,
+    now_ms: i64,
+) -> Result<bool, DbError> {
+    let updated = connection.execute(
+        "UPDATE threads SET status = ?3, updated_at = ?4
+         WHERE id = ?1 AND agent_id = ?2 AND status <> ?3",
+        params![thread_id, agent_id, ThreadStatus::Done.as_str(), now_ms],
+    )?;
+    Ok(updated > 0)
+}
+
+fn get_thread_sync(
+    connection: &Connection,
+    agent_id: &str,
+    thread_id: &str,
+) -> Result<Option<ThreadRecord>, DbError> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {THREAD_COLUMNS} FROM threads WHERE id = ?1 AND agent_id = ?2"
+    ))?;
+    let mut rows = statement.query(params![thread_id, agent_id])?;
+
+    match rows.next()? {
+        Some(row) => Ok(Some(thread_from_row(row)?)),
+        None => Ok(None),
+    }
+}
+
+fn list_threads_sync(
+    connection: &Connection,
+    agent_id: Option<&str>,
+    status: Option<ThreadStatus>,
+    limit: usize,
+) -> Result<Vec<ThreadRecord>, DbError> {
+    let limit = sql_limit(limit)?;
+    let status = status.map(|status| status.as_str().to_string());
+    let mut statement = connection.prepare(&format!(
+        "SELECT {THREAD_COLUMNS}
+         FROM threads
+         WHERE (?1 IS NULL OR agent_id = ?1)
+           AND (?2 IS NULL OR status = ?2)
+         ORDER BY CASE status
+                    WHEN 'open' THEN 0
+                    WHEN 'waiting' THEN 1
+                    WHEN 'blocked' THEN 2
+                    ELSE 3
+                  END,
+                  CASE priority
+                    WHEN 'high' THEN 0
+                    WHEN 'normal' THEN 1
+                    ELSE 2
+                  END,
+                  updated_at DESC,
+                  id ASC
+         LIMIT ?3"
+    ))?;
+    let rows = statement.query_map(params![agent_id, status, limit], thread_from_row)?;
+
+    let mut threads = Vec::new();
+    for row in rows {
+        threads.push(row?);
+    }
+    Ok(threads)
+}
+
+fn add_watcher_sync(connection: &Connection, watcher: &NewWatcher) -> Result<String, DbError> {
+    let cmd = watcher.cmd.trim();
+    if cmd.is_empty() {
+        return Err(DbError::InvalidData(
+            "watcher cmd must not be empty".to_string(),
+        ));
+    }
+    if watcher.interval_secs == 0 {
+        return Err(DbError::InvalidData(
+            "watcher interval must be greater than zero".to_string(),
+        ));
+    }
+    let interval_secs = i64::try_from(watcher.interval_secs)
+        .map_err(|_| DbError::InvalidData("watcher interval exceeds i64::MAX".to_string()))?;
+
+    let id = match watcher.id.as_deref() {
+        Some(raw) => {
+            let id = raw.trim();
+            let valid = (1..=64).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+            if !valid || id.starts_with("cfg:") {
+                return Err(DbError::InvalidData(format!("invalid watcher id '{raw}'")));
+            }
+            id.to_string()
+        }
+        None => new_watcher_id(),
+    };
+    connection.execute(
+        "INSERT INTO watchers (
+            id, agent_id, cmd, interval_secs, mode, event_type, entity_id, reason,
+            active_hours, emit_initial, next_check_at, enabled
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)",
+        params![
+            id,
+            watcher.agent_id,
+            cmd,
+            interval_secs,
+            watcher.mode.as_str(),
+            watcher.event_type,
+            normalize_text(watcher.entity_id.as_deref()),
+            normalize_text(watcher.reason.as_deref()),
+            normalize_text(watcher.active_hours.as_deref()),
+            watcher.emit_initial,
+            watcher.next_check_at,
+        ],
+    )?;
+    Ok(id)
+}
+
+fn remove_watcher_sync(
+    connection: &Connection,
+    agent_id: &str,
+    watcher_id: &str,
+) -> Result<bool, DbError> {
+    let removed = connection.execute(
+        "DELETE FROM watchers
+         WHERE id = ?1 AND agent_id = ?2 AND substr(id, 1, 4) <> 'cfg:'",
+        params![watcher_id, agent_id],
+    )?;
+    Ok(removed > 0)
+}
+
+fn list_watchers_sync(
+    connection: &Connection,
+    agent_id: Option<&str>,
+    only_enabled: bool,
+) -> Result<Vec<WatcherRecord>, DbError> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {WATCHER_COLUMNS}
+         FROM watchers
+         WHERE (?1 IS NULL OR agent_id = ?1)
+           AND (?2 = 0 OR enabled = 1)
+         ORDER BY next_check_at ASC, id ASC"
+    ))?;
+    let rows = statement.query_map(params![agent_id, only_enabled], watcher_from_row)?;
+
+    let mut watchers = Vec::new();
+    for row in rows {
+        watchers.push(row?);
+    }
+    Ok(watchers)
+}
+
+fn claim_due_watchers_sync(
+    connection: &mut Connection,
+    now_ms: i64,
+    limit: usize,
+) -> Result<Vec<WatcherRecord>, DbError> {
+    let limit = sql_limit(limit)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let due = {
+        let mut statement = tx.prepare(&format!(
+            "SELECT {WATCHER_COLUMNS}
+             FROM watchers
+             WHERE enabled = 1 AND next_check_at <= ?1
+             ORDER BY next_check_at ASC, id ASC
+             LIMIT ?2"
+        ))?;
+        let rows = statement.query_map(params![now_ms, limit], watcher_from_row)?;
+
+        let mut due = Vec::new();
+        for row in rows {
+            due.push(row?);
+        }
+        due
+    };
+
+    let mut due = due;
+    for watcher in &mut due {
+        let interval_secs = i64::try_from(watcher.interval_secs).unwrap_or(i64::MAX);
+        let interval_ms = interval_secs.max(1).saturating_mul(1_000);
+        let next_check_at = now_ms.saturating_add(interval_ms);
+        tx.execute(
+            "UPDATE watchers SET next_check_at = ?2 WHERE id = ?1",
+            params![watcher.id, next_check_at],
+        )?;
+        watcher.next_check_at = next_check_at;
+    }
+
+    tx.commit()?;
+    Ok(due)
+}
+
+fn record_watcher_check_sync(
+    connection: &Connection,
+    check: &WatcherCheck,
+) -> Result<bool, DbError> {
+    let updated = connection.execute(
+        "UPDATE watchers
+         SET last_hash = ?2, last_excerpt = ?3, last_checked_at = ?4, next_check_at = ?5
+         WHERE id = ?1 AND enabled = 1",
+        params![
+            check.id,
+            check.last_hash,
+            check.last_excerpt,
+            check.checked_at,
+            check.next_check_at,
+        ],
+    )?;
+    Ok(updated > 0)
+}
+
+fn sync_config_watchers_sync(
+    connection: &mut Connection,
+    agent_id: &str,
+    watchers: &[ConfigWatcherSync],
+) -> Result<usize, DbError> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut synced = 0;
+    let mut current_ids = Vec::with_capacity(watchers.len());
+
+    for watcher in watchers {
+        current_ids.push(watcher.id.as_str());
+        let interval_secs = i64::try_from(watcher.interval_secs)
+            .map_err(|_| DbError::InvalidData("watcher interval exceeds i64::MAX".to_string()))?;
+
+        let existing: Option<(String, i64, String, bool, i64)> = tx
+            .query_row(
+                "SELECT cmd, interval_secs, mode, enabled, next_check_at
+                 FROM watchers WHERE id = ?1",
+                params![watcher.id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let signature_same = existing
+            .as_ref()
+            .is_some_and(|(cmd, interval, mode, _, _)| {
+                cmd == &watcher.cmd && *interval == interval_secs && mode == watcher.mode.as_str()
+            });
+        let next_check_at = match &existing {
+            Some((_, _, _, existing_enabled, existing_next_check_at))
+                if signature_same && *existing_enabled && watcher.enabled =>
+            {
+                *existing_next_check_at
+            }
+            _ => watcher.next_check_at,
+        };
+        let reset_state = existing.is_some() && !signature_same;
+
+        if existing.is_some() {
+            tx.execute(
+                "UPDATE watchers
+                 SET cmd = ?2, interval_secs = ?3, mode = ?4, event_type = ?5,
+                     entity_id = ?6, reason = ?7, active_hours = ?8, emit_initial = ?9,
+                     next_check_at = ?10, enabled = ?11,
+                     last_hash = CASE WHEN ?12 THEN NULL ELSE last_hash END,
+                     last_excerpt = CASE WHEN ?12 THEN NULL ELSE last_excerpt END,
+                     last_checked_at = CASE WHEN ?12 THEN NULL ELSE last_checked_at END
+                 WHERE id = ?1",
+                params![
+                    watcher.id,
+                    watcher.cmd,
+                    interval_secs,
+                    watcher.mode.as_str(),
+                    watcher.event_type,
+                    normalize_text(watcher.entity_id.as_deref()),
+                    normalize_text(watcher.reason.as_deref()),
+                    normalize_text(watcher.active_hours.as_deref()),
+                    watcher.emit_initial,
+                    next_check_at,
+                    watcher.enabled,
+                    reset_state,
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO watchers (
+                    id, agent_id, cmd, interval_secs, mode, event_type, entity_id, reason,
+                    active_hours, emit_initial, next_check_at, enabled
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    watcher.id,
+                    agent_id,
+                    watcher.cmd,
+                    interval_secs,
+                    watcher.mode.as_str(),
+                    watcher.event_type,
+                    normalize_text(watcher.entity_id.as_deref()),
+                    normalize_text(watcher.reason.as_deref()),
+                    normalize_text(watcher.active_hours.as_deref()),
+                    watcher.emit_initial,
+                    next_check_at,
+                    watcher.enabled,
+                ],
+            )?;
+        }
+        synced += 1;
+    }
+
+    let prefix = format!("cfg:{agent_id}:%");
+    let mut sql =
+        String::from("UPDATE watchers SET enabled = 0 WHERE agent_id = ?1 AND id LIKE ?2");
+    if !current_ids.is_empty() {
+        let placeholders = (0..current_ids.len())
+            .map(|index| format!("?{}", index + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        sql.push_str(&format!(" AND id NOT IN ({placeholders})"));
+    }
+
+    let mut values = Vec::with_capacity(2 + current_ids.len());
+    values.push(SqlValue::Text(agent_id.to_string()));
+    values.push(SqlValue::Text(prefix));
+    for id in &current_ids {
+        values.push(SqlValue::Text((*id).to_string()));
+    }
+    tx.execute(&sql, rusqlite::params_from_iter(values))?;
+
+    tx.commit()?;
+    Ok(synced)
+}
+
+fn disable_orphan_config_watchers_sync(
+    connection: &mut Connection,
+    active_agents: &HashSet<String>,
+) -> Result<usize, DbError> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut sql = String::from("UPDATE watchers SET enabled = 0 WHERE enabled = 1 AND id LIKE ?1");
+    let mut values = Vec::with_capacity(1 + active_agents.len());
+    values.push(SqlValue::Text("cfg:%".to_string()));
+
+    if !active_agents.is_empty() {
+        let mut sorted: Vec<&str> = active_agents.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        let placeholders = (0..sorted.len())
+            .map(|index| format!("?{}", index + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        sql.push_str(&format!(" AND agent_id NOT IN ({placeholders})"));
+        for agent_id in sorted {
+            values.push(SqlValue::Text(agent_id.to_string()));
+        }
+    }
+
+    let disabled = tx.execute(&sql, rusqlite::params_from_iter(values))?;
+    tx.commit()?;
+    Ok(disabled)
 }
 
 fn sql_limit(limit: usize) -> Result<i64, DbError> {
@@ -2598,12 +3406,49 @@ fn schedule_from_row(row: &Row<'_>) -> rusqlite::Result<ScheduleRecord> {
         agent_id: row.get("agent_id")?,
         entity_id: row.get("entity_id")?,
         cron_expr: row.get("cron_expr")?,
+        spec_json: row.get("spec_json")?,
         next_run_at: row.get("next_run_at")?,
         event_type: row.get("event_type")?,
         payload_json: row.get("payload_json")?,
         wakeup_depth: row.get("wakeup_depth")?,
         enabled: row.get("enabled")?,
         created_by_run: row.get("created_by_run")?,
+    })
+}
+
+fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
+    Ok(ThreadRecord {
+        id: row.get("id")?,
+        agent_id: row.get("agent_id")?,
+        title: row.get("title")?,
+        status: row.get::<_, DbEnum<ThreadStatus>>("status")?.0,
+        priority: row.get::<_, DbEnum<ThreadPriority>>("priority")?.0,
+        entity_id: row.get("entity_id")?,
+        next_step: row.get("next_step")?,
+        notes: row.get("notes")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn watcher_from_row(row: &Row<'_>) -> rusqlite::Result<WatcherRecord> {
+    let interval_secs: i64 = row.get("interval_secs")?;
+    Ok(WatcherRecord {
+        id: row.get("id")?,
+        agent_id: row.get("agent_id")?,
+        cmd: row.get("cmd")?,
+        interval_secs: u64::try_from(interval_secs).unwrap_or(0),
+        mode: row.get::<_, DbEnum<WatcherMode>>("mode")?.0,
+        event_type: row.get("event_type")?,
+        entity_id: row.get("entity_id")?,
+        reason: row.get("reason")?,
+        active_hours: row.get("active_hours")?,
+        emit_initial: row.get("emit_initial")?,
+        last_hash: row.get("last_hash")?,
+        last_excerpt: row.get("last_excerpt")?,
+        last_checked_at: row.get("last_checked_at")?,
+        next_check_at: row.get("next_check_at")?,
+        enabled: row.get("enabled")?,
     })
 }
 
@@ -2699,7 +3544,7 @@ mod tests {
                 row.get(0)
             })
             .expect("recorded migrations");
-        assert_eq!(migrations, 2);
+        assert_eq!(migrations, 3);
 
         let triaged_column: i64 = connection
             .query_row(
@@ -2709,6 +3554,15 @@ mod tests {
             )
             .expect("triaged column");
         assert_eq!(triaged_column, 1);
+
+        let spec_json_column: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('schedules') WHERE name = 'spec_json'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("spec_json column");
+        assert_eq!(spec_json_column, 1);
 
         let event_indexes: i64 = connection
             .query_row(
@@ -2735,13 +3589,14 @@ mod tests {
                 "SELECT COUNT(*) FROM sqlite_master
                  WHERE type = 'table' AND name IN (
                     'events', 'entity_locks', 'runs', 'memories', 'memories_fts',
-                    'schedules', 'agent_overrides', 'session_attachments', 'schema_migrations'
+                    'schedules', 'agent_overrides', 'session_attachments', 'threads',
+                    'watchers', 'schema_migrations'
                  )",
                 [],
                 |row| row.get(0),
             )
             .expect("created tables");
-        assert_eq!(tables, 9);
+        assert_eq!(tables, 11);
 
         let removed_tables: i64 = connection
             .query_row(
@@ -4035,6 +4890,7 @@ mod tests {
             agent_id: agent_id.to_string(),
             entity_id: Some("entity-1".to_string()),
             cron_expr: cron_expr.map(ToString::to_string),
+            spec_json: None,
             next_run_at,
             event_type: "timer".to_string(),
             payload_json: r#"{"reason":"test"}"#.to_string(),
@@ -4286,7 +5142,8 @@ mod tests {
         ConfigScheduleSync {
             id: id.to_string(),
             entity_id: Some("entity-1".to_string()),
-            cron_expr: cron.to_string(),
+            cron_expr: Some(cron.to_string()),
+            spec_json: None,
             next_run_at,
             event_type: "timer".to_string(),
             payload_json: r#"{"reason":"test"}"#.to_string(),
@@ -4477,6 +5334,431 @@ mod tests {
             .await
             .expect("list agent-a after orphan disable");
         assert!(schedule_by_id(&agent_a_after, &agent_schedule).enabled);
+    }
+
+    fn new_thread(agent_id: &str, title: &str, priority: ThreadPriority, now_ms: i64) -> NewThread {
+        NewThread {
+            agent_id: agent_id.to_string(),
+            title: title.to_string(),
+            priority,
+            entity_id: Some("entity-1".to_string()),
+            next_step: Some("first step".to_string()),
+            notes: Some("notes".to_string()),
+            now_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn threads_round_trip_updates_and_closes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, _path) = open_db(&dir).await;
+
+        let normal = handle
+            .add_thread(new_thread(
+                "agent-a",
+                "normal goal",
+                ThreadPriority::Normal,
+                1_000,
+            ))
+            .await
+            .expect("normal thread");
+        let high = handle
+            .add_thread(new_thread(
+                "agent-a",
+                "high goal",
+                ThreadPriority::High,
+                2_000,
+            ))
+            .await
+            .expect("high thread");
+        handle
+            .add_thread(new_thread(
+                "agent-b",
+                "other goal",
+                ThreadPriority::High,
+                3_000,
+            ))
+            .await
+            .expect("other thread");
+
+        assert!(normal.starts_with("thr_"));
+        assert!(high.starts_with("thr_"));
+
+        let threads = handle
+            .list_threads(Some("agent-a".to_string()), None, 10)
+            .await
+            .expect("list threads");
+        let ids: Vec<&str> = threads.iter().map(|thread| thread.id.as_str()).collect();
+        assert_eq!(ids, vec![high.as_str(), normal.as_str()]);
+        assert_eq!(threads[0].status, ThreadStatus::Open);
+        assert_eq!(threads[0].priority, ThreadPriority::High);
+
+        assert!(handle
+            .update_thread(ThreadUpdate {
+                agent_id: "agent-a".to_string(),
+                id: high.clone(),
+                title: Some("renamed goal".to_string()),
+                status: Some(ThreadStatus::Waiting),
+                priority: Some(ThreadPriority::Low),
+                entity_id: Some(String::new()),
+                next_step: Some("waiting on review".to_string()),
+                notes: Some(String::new()),
+                now_ms: 4_000,
+            })
+            .await
+            .expect("update thread"));
+
+        let updated = handle
+            .get_thread("agent-a".to_string(), high.clone())
+            .await
+            .expect("get thread")
+            .expect("thread exists");
+        assert_eq!(updated.title, "renamed goal");
+        assert_eq!(updated.status, ThreadStatus::Waiting);
+        assert_eq!(updated.priority, ThreadPriority::Low);
+        assert_eq!(updated.entity_id, None);
+        assert_eq!(updated.next_step.as_deref(), Some("waiting on review"));
+        assert_eq!(updated.notes, None);
+        assert_eq!(updated.updated_at, 4_000);
+
+        assert!(handle
+            .close_thread("agent-a".to_string(), high.clone(), 5_000)
+            .await
+            .expect("close thread"));
+        assert!(!handle
+            .close_thread("agent-a".to_string(), high.clone(), 5_000)
+            .await
+            .expect("close again"));
+        assert!(!handle
+            .close_thread("agent-b".to_string(), normal.clone(), 5_000)
+            .await
+            .expect("close with wrong agent"));
+
+        let done = handle
+            .list_threads(Some("agent-a".to_string()), Some(ThreadStatus::Done), 10)
+            .await
+            .expect("list done");
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].id, high);
+
+        let limited = handle
+            .list_threads(Some("agent-a".to_string()), None, 1)
+            .await
+            .expect("list limited");
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].id, normal);
+
+        assert!(matches!(
+            handle
+                .update_thread(ThreadUpdate {
+                    agent_id: "agent-a".to_string(),
+                    id: normal,
+                    title: Some("   ".to_string()),
+                    status: None,
+                    priority: None,
+                    entity_id: None,
+                    next_step: None,
+                    notes: None,
+                    now_ms: 6_000,
+                })
+                .await,
+            Err(DbError::InvalidData(_))
+        ));
+    }
+
+    fn new_watcher(agent_id: &str, cmd: &str, next_check_at: i64) -> NewWatcher {
+        NewWatcher {
+            id: None,
+            agent_id: agent_id.to_string(),
+            cmd: cmd.to_string(),
+            interval_secs: 300,
+            mode: WatcherMode::OnChange,
+            event_type: "watcher_signal".to_string(),
+            entity_id: Some("entity-1".to_string()),
+            reason: Some("health".to_string()),
+            active_hours: Some("09:00-18:00".to_string()),
+            emit_initial: false,
+            next_check_at,
+        }
+    }
+
+    fn config_watcher(id: &str, cmd: &str, next_check_at: i64) -> ConfigWatcherSync {
+        ConfigWatcherSync {
+            id: id.to_string(),
+            cmd: cmd.to_string(),
+            interval_secs: 300,
+            mode: WatcherMode::OnChange,
+            event_type: "watcher_signal".to_string(),
+            entity_id: Some("entity-1".to_string()),
+            reason: Some("health".to_string()),
+            active_hours: Some("09:00-18:00".to_string()),
+            emit_initial: true,
+            next_check_at,
+            enabled: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn watchers_claim_record_remove_and_protect_config_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, _path) = open_db(&dir).await;
+        let now = 1_000_000;
+
+        let agent_watcher = handle
+            .add_watcher(new_watcher("agent-a", "check-leads", now - 1))
+            .await
+            .expect("agent watcher");
+        let config_id = "cfg:agent-a:pipeline".to_string();
+        handle
+            .sync_config_watchers(
+                "agent-a".to_string(),
+                vec![config_watcher(&config_id, "check-pipeline", now + 300_000)],
+            )
+            .await
+            .expect("config watcher");
+
+        assert!(agent_watcher.starts_with("wat_"));
+
+        let claimed = handle
+            .claim_due_watchers(now, 10)
+            .await
+            .expect("claim due watchers");
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, agent_watcher);
+        assert_eq!(claimed[0].next_check_at, now + 300_000);
+
+        assert!(handle
+            .claim_due_watchers(now, 10)
+            .await
+            .expect("claim again")
+            .is_empty());
+
+        assert!(handle
+            .record_watcher_check(WatcherCheck {
+                id: agent_watcher.clone(),
+                checked_at: now,
+                next_check_at: now + 300_000,
+                last_hash: Some("hash-2".to_string()),
+                last_excerpt: Some("changed".to_string()),
+            })
+            .await
+            .expect("record watcher check"));
+
+        let stored = handle
+            .list_watchers(Some("agent-a".to_string()), true)
+            .await
+            .expect("list watchers");
+        assert_eq!(stored.len(), 2);
+        let stored_agent = stored
+            .iter()
+            .find(|watcher| watcher.id == agent_watcher)
+            .expect("agent watcher listed");
+        assert_eq!(stored_agent.last_hash.as_deref(), Some("hash-2"));
+        assert_eq!(stored_agent.last_excerpt.as_deref(), Some("changed"));
+        assert_eq!(stored_agent.last_checked_at, Some(now));
+        let stored_config = stored
+            .iter()
+            .find(|watcher| watcher.id == config_id)
+            .expect("config watcher listed");
+        assert!(stored_config.emit_initial);
+
+        assert!(handle
+            .remove_watcher("agent-a".to_string(), agent_watcher.clone())
+            .await
+            .expect("remove agent watcher"));
+        assert!(!handle
+            .remove_watcher("agent-a".to_string(), agent_watcher.clone())
+            .await
+            .expect("remove again"));
+        assert!(!handle
+            .remove_watcher("agent-a".to_string(), config_id.clone())
+            .await
+            .expect("config watcher is protected"));
+        assert!(!handle
+            .remove_watcher("agent-b".to_string(), config_id.clone())
+            .await
+            .expect("config watcher belongs to agent-a"));
+
+        handle
+            .sync_config_watchers("agent-a".to_string(), Vec::new())
+            .await
+            .expect("remove config watcher");
+        let stored = handle
+            .list_watchers(Some("agent-a".to_string()), false)
+            .await
+            .expect("list all watchers");
+        let stored_config = stored
+            .iter()
+            .find(|watcher| watcher.id == config_id)
+            .expect("disabled config watcher listed");
+        assert!(!stored_config.enabled);
+
+        assert_eq!(
+            handle
+                .disable_orphan_config_watchers(HashSet::from(["agent-b".to_string()]))
+                .await
+                .expect("disable orphan watchers"),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn watchers_accept_explicit_ids_and_reject_config_prefixes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, _path) = open_db(&dir).await;
+
+        let mut watcher = new_watcher("agent-a", "check-leads", 1_000);
+        watcher.id = Some("lead-flow".to_string());
+        let id = handle
+            .add_watcher(watcher)
+            .await
+            .expect("explicit watcher id");
+        assert_eq!(id, "lead-flow");
+
+        let mut reserved = new_watcher("agent-a", "check-leads", 1_000);
+        reserved.id = Some("cfg:agent-a:pulse".to_string());
+        assert!(matches!(
+            handle.add_watcher(reserved).await,
+            Err(DbError::InvalidData(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn sync_config_watchers_preserves_next_check_and_resets_changed_commands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, _path) = open_db(&dir).await;
+        let now = 1_000_000;
+        let id = "cfg:agent-a:pipeline";
+
+        handle
+            .sync_config_watchers(
+                "agent-a".to_string(),
+                vec![config_watcher(id, "check-pipeline", now + 300_000)],
+            )
+            .await
+            .expect("initial sync");
+
+        handle
+            .sync_config_watchers(
+                "agent-a".to_string(),
+                vec![config_watcher(id, "check-pipeline", now + 900_000)],
+            )
+            .await
+            .expect("idempotent sync");
+        let stored = handle
+            .list_watchers(Some("agent-a".to_string()), false)
+            .await
+            .expect("list after idempotent sync");
+        assert_eq!(stored[0].next_check_at, now + 300_000);
+
+        handle
+            .record_watcher_check(WatcherCheck {
+                id: id.to_string(),
+                checked_at: now,
+                next_check_at: now + 300_000,
+                last_hash: Some("hash-1".to_string()),
+                last_excerpt: Some("first".to_string()),
+            })
+            .await
+            .expect("record state");
+
+        handle
+            .sync_config_watchers(
+                "agent-a".to_string(),
+                vec![config_watcher(id, "check-new-pipeline", now + 600_000)],
+            )
+            .await
+            .expect("changed command sync");
+        let stored = handle
+            .list_watchers(Some("agent-a".to_string()), false)
+            .await
+            .expect("list after command change");
+        assert_eq!(stored[0].cmd, "check-new-pipeline");
+        assert_eq!(stored[0].next_check_at, now + 600_000);
+        assert_eq!(stored[0].last_hash, None);
+        assert_eq!(stored[0].last_checked_at, None);
+
+        let mut disabled = config_watcher(id, "check-new-pipeline", now + 1_200_000);
+        disabled.enabled = false;
+        handle
+            .sync_config_watchers("agent-a".to_string(), vec![disabled])
+            .await
+            .expect("disable sync");
+        let stored = handle
+            .list_watchers(Some("agent-a".to_string()), false)
+            .await
+            .expect("list disabled");
+        assert!(!stored[0].enabled);
+        assert_eq!(stored[0].next_check_at, now + 1_200_000);
+    }
+
+    #[tokio::test]
+    async fn fire_due_schedules_advances_spec_json_and_disables_invalid_specs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, _path) = open_db(&dir).await;
+        let now = 1_000_000;
+        let every = r#"{"kind":"every","min_secs":60,"max_secs":60,"timezone":"utc"}"#;
+
+        let id = handle
+            .add_schedule(NewSchedule {
+                spec_json: Some(every.to_string()),
+                ..new_schedule("agent-a", None, now - 1)
+            })
+            .await
+            .expect("organic schedule");
+        let invalid = handle
+            .add_schedule(NewSchedule {
+                spec_json: Some(r#"{"kind":"every","min_secs":0,"max_secs":0}"#.to_string()),
+                ..new_schedule("agent-a", None, now - 1)
+            })
+            .await
+            .expect("invalid organic schedule");
+
+        assert_eq!(handle.fire_due_schedules(now).await.expect("fire"), 1);
+        assert_eq!(
+            handle
+                .count_pending_events(Some("agent-a".to_string()))
+                .await
+                .expect("pending"),
+            1
+        );
+        let schedules = handle
+            .list_schedules(Some("agent-a".to_string()), false)
+            .await
+            .expect("list schedules");
+        let stored = schedule_by_id(&schedules, &id);
+        assert!(stored.enabled);
+        assert_eq!(stored.spec_json.as_deref(), Some(every));
+        assert_eq!(stored.next_run_at, now + 60_000);
+        assert!(!schedule_by_id(&schedules, &invalid).enabled);
+    }
+
+    #[tokio::test]
+    async fn fire_due_window_schedule_moves_to_the_next_day() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, _path) = open_db(&dir).await;
+        let monday = 1_797_238_800_000;
+        let tuesday_start = 1_797_325_200_000;
+        let tuesday_end = 1_797_334_200_000;
+        let window = r#"{"kind":"window","start":"09:00","end":"11:30","timezone":"utc"}"#;
+
+        let id = handle
+            .add_schedule(NewSchedule {
+                spec_json: Some(window.to_string()),
+                ..new_schedule("agent-a", None, monday)
+            })
+            .await
+            .expect("window schedule");
+
+        assert_eq!(handle.fire_due_schedules(monday).await.expect("fire"), 1);
+        let schedules = handle
+            .list_schedules(Some("agent-a".to_string()), false)
+            .await
+            .expect("list schedules");
+        let stored = schedule_by_id(&schedules, &id);
+        assert!(stored.enabled);
+        assert!(stored.next_run_at >= tuesday_start);
+        assert!(stored.next_run_at <= tuesday_end);
     }
 
     #[tokio::test]

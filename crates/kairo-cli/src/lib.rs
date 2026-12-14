@@ -12,6 +12,8 @@ pub mod prompt;
 pub mod session;
 pub mod triage;
 pub mod upgrade;
+pub mod wake;
+pub mod watcher;
 
 use std::env;
 use std::fs;
@@ -21,10 +23,15 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use kairo_core::{
-    is_valid_agent_id, load_all_agents, load_global_config, now_epoch_ms, parse_duration_secs,
-    AgentConfig, AgentMode, KairoPaths, MemoryRecord, NewEvent, RunRecord, ScheduleRecord,
+    format_local_timestamp, is_valid_agent_id, load_all_agents, load_global_config,
+    next_spec_epoch_ms, now_epoch_ms, parse_at_epoch_ms, parse_between_epoch_ms,
+    parse_duration_secs, parse_time_window, parse_timezone, AgentConfig, AgentMode, KairoPaths,
+    MemoryRecord, NewEvent, RunRecord, ScheduleRecord, ScheduleSpec, ScheduleTimezone,
+    SessionDelivery, ThreadStatus,
 };
-use kairo_db::{CostReportRow, DbHandle, EmitResult, SessionAttachment};
+use kairo_db::{
+    CostReportRow, DbHandle, EmitResult, NewThread, NewWatcher, SessionAttachment, ThreadUpdate,
+};
 use kairo_ipc::{IpcClient, IpcRequest, IpcResponse, MAX_WAIT_SECS};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
@@ -32,7 +39,8 @@ use tokio::io::AsyncReadExt;
 use crate::agent_mgmt::CreateAgentArgs;
 use crate::cli::{
     AgentCommand, Cli, Command, CostCommand, DaemonCommand, HygieneCommand, InstallClientArg,
-    MemCommand, RunCommand, RunsCommand, ScheduleCommand,
+    MemCommand, RunCommand, RunsCommand, ScheduleCommand, ThreadCommand, WakeDriverCommand,
+    WatchCommand,
 };
 use crate::install::InstallClient;
 
@@ -59,6 +67,9 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Command::Install { client, dir } => {
             let client = match client {
                 InstallClientArg::Claude => InstallClient::Claude,
+                InstallClientArg::Codex => InstallClient::Codex,
+                InstallClientArg::Antigravity => InstallClient::Antigravity,
+                InstallClientArg::Opencode => InstallClient::Opencode,
                 InstallClientArg::Agents => InstallClient::Agents,
                 InstallClientArg::All => InstallClient::All,
             };
@@ -172,7 +183,16 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Command::Schedule { action, agent } => {
             let token = resolve_run_token(&paths, run_token, agent.as_deref())?;
             let client = IpcClient::new(socket_path);
-            handle_schedule_command(&client, token, action).await?;
+            handle_schedule_command(&paths, &client, token, agent.as_deref(), action).await?;
+        }
+        Command::Thread { action, agent } => {
+            handle_thread_command(&paths, &socket_path, run_token, agent, action).await?;
+        }
+        Command::Watch { action } => {
+            handle_watch_command(&paths, &socket_path, run_token, action).await?;
+        }
+        Command::WakeDriver { action } => {
+            handle_wake_driver_command(action).await?;
         }
         Command::Run { action, agent } => {
             let explicit_run_token = run_token.is_some();
@@ -204,6 +224,11 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     delivery,
                     wake_cmd,
                     always_on,
+                    every,
+                    window,
+                    active_hours,
+                    days,
+                    timezone,
                 } => {
                     agent_mgmt::create_agent(
                         &paths,
@@ -217,6 +242,11 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                             delivery: delivery.into(),
                             wake_cmd,
                             always_on,
+                            every,
+                            window,
+                            active_hours,
+                            days,
+                            timezone,
                         },
                     )
                     .await?;
@@ -306,6 +336,10 @@ fn is_admin_command(command: &Command) -> bool {
                     | AgentCommand::Pause { .. }
                     | AgentCommand::Resume { .. }
             }
+            | Command::Watch {
+                action: WatchCommand::Add { .. } | WatchCommand::Remove { .. }
+            }
+            | Command::WakeDriver { .. }
     )
 }
 
@@ -475,34 +509,101 @@ async fn handle_mem_command(
     Ok(())
 }
 
+fn agent_schedule_timezone(
+    paths: &KairoPaths,
+    agent: Option<&str>,
+) -> (ScheduleTimezone, Option<String>) {
+    let Some(agent_id) = agent else {
+        return (ScheduleTimezone::Local, None);
+    };
+    match load_agent_by_id(paths, agent_id) {
+        Ok(agent) => (
+            agent
+                .effective_timezone()
+                .unwrap_or(ScheduleTimezone::Local),
+            agent.agent.timezone.clone(),
+        ),
+        Err(_) => (ScheduleTimezone::Local, None),
+    }
+}
+
+fn delay_secs_until(target_ms: i64, now_ms: i64) -> u64 {
+    let diff_ms = target_ms.saturating_sub(now_ms).max(1_000);
+    u64::try_from(diff_ms.saturating_add(999) / 1_000)
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
 async fn handle_schedule_command(
+    paths: &KairoPaths,
     client: &IpcClient,
     run_token: String,
+    agent: Option<&str>,
     action: ScheduleCommand,
 ) -> anyhow::Result<()> {
     match action {
         ScheduleCommand::Add {
             delay,
+            at,
+            between,
             cron,
             event_type,
             reason,
             entity,
             payload,
         } => {
-            let delay_secs = match (&delay, &cron) {
-                (Some(_), Some(_)) | (None, None) => {
-                    bail!("provide exactly one of --in or --cron");
+            let provided = usize::from(delay.is_some())
+                + usize::from(at.is_some())
+                + usize::from(between.is_some())
+                + usize::from(cron.is_some());
+            if provided != 1 {
+                bail!("provide exactly one of --in, --at, --between, or --cron");
+            }
+
+            let now_ms = now_epoch_ms();
+            let (timezone, agent_timezone) = agent_schedule_timezone(paths, agent);
+            let mut delay_secs = None;
+            let mut cron_expr = None;
+            let mut spec_json = None;
+
+            if let Some(raw) = delay.as_deref() {
+                delay_secs = Some(parse_duration_secs(raw)?);
+            }
+            if let Some(raw) = at.as_deref() {
+                let target = parse_at_epoch_ms(raw, now_ms, &timezone)
+                    .with_context(|| format!("parse --at '{raw}'"))?;
+                delay_secs = Some(delay_secs_until(target, now_ms));
+            }
+            if let Some(raw) = between.as_deref() {
+                let target = parse_between_epoch_ms(raw, now_ms, &timezone)
+                    .with_context(|| format!("parse --between '{raw}'"))?;
+                delay_secs = Some(delay_secs_until(target, now_ms));
+            }
+            if let Some(expr) = cron.as_deref() {
+                let parsed_timezone = agent_timezone.as_deref().map(parse_timezone).transpose()?;
+                if let Some(timezone) = agent_timezone
+                    .clone()
+                    .filter(|_| parsed_timezone != Some(ScheduleTimezone::Utc))
+                {
+                    let spec = ScheduleSpec::Cron {
+                        expr: expr.to_string(),
+                        timezone: Some(timezone),
+                    };
+                    next_spec_epoch_ms(&spec, now_ms)
+                        .with_context(|| format!("invalid cron '{expr}'"))?;
+                    spec_json = Some(serde_json::to_string(&spec)?);
+                } else {
+                    cron_expr = Some(expr.to_string());
                 }
-                (Some(raw), None) => Some(parse_duration_secs(raw)?),
-                (None, Some(_)) => None,
-            };
+            }
 
             let data = ipc_request(
                 client,
                 IpcRequest::ScheduleAdd {
                     run_token,
                     delay_secs,
-                    cron_expr: cron,
+                    cron_expr,
+                    spec_json,
                     entity_id: entity,
                     event_type,
                     reason,
@@ -546,21 +647,464 @@ async fn handle_schedule_command(
             if schedules.is_empty() {
                 println!("no schedules");
             } else {
-                println!("ID  NEXT_RUN_AT  TYPE  ENTITY  CRON");
+                let (timezone, _) = agent_schedule_timezone(paths, agent);
+                let now_ms = now_epoch_ms();
+                println!("ID  NEXT_RUN_AT  TYPE  ENTITY  RHYTHM");
                 for schedule in schedules {
                     println!(
                         "{}  {}  {}  {}  {}",
                         schedule.id,
-                        schedule.next_run_at,
+                        format_local_timestamp(schedule.next_run_at, now_ms, &timezone),
                         schedule.event_type,
                         schedule.entity_id.as_deref().unwrap_or("global"),
-                        schedule.cron_expr.as_deref().unwrap_or("-")
+                        schedule_rhythm_label(&schedule)
                     );
                 }
             }
         }
     }
     Ok(())
+}
+
+fn schedule_rhythm_label(schedule: &ScheduleRecord) -> String {
+    if let Some(expr) = schedule.cron_expr.as_deref() {
+        return expr.to_string();
+    }
+    let Some(raw) = schedule.spec_json.as_deref() else {
+        return "-".to_string();
+    };
+    match serde_json::from_str::<ScheduleSpec>(raw) {
+        Ok(ScheduleSpec::Cron { expr, .. }) => expr,
+        Ok(ScheduleSpec::Every {
+            min_secs, max_secs, ..
+        }) => {
+            format!("every {min_secs}s..{max_secs}s")
+        }
+        Ok(ScheduleSpec::Window { start, end, .. }) => format!("window {start}-{end}"),
+        Err(_) => "spec".to_string(),
+    }
+}
+
+fn thread_run_token(
+    paths: &KairoPaths,
+    explicit_run_token: Option<String>,
+    agent: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(token) = explicit_run_token {
+        return Ok(Some(token));
+    }
+    if let Some(token) = env::var_os("KAIRO_RUN_TOKEN")
+        .map(|value| value.to_string_lossy().into_owned())
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(Some(token));
+    }
+    if let Some(agent_id) = agent {
+        if let Ok(token) = session::load_session_token(paths, agent_id) {
+            if !token.trim().is_empty() {
+                return Ok(Some(token));
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn handle_thread_command(
+    paths: &KairoPaths,
+    socket_path: &std::path::Path,
+    explicit_run_token: Option<String>,
+    agent: Option<String>,
+    action: ThreadCommand,
+) -> anyhow::Result<()> {
+    if let Some(token) = thread_run_token(paths, explicit_run_token, agent.as_deref())? {
+        let client = IpcClient::new(socket_path.to_path_buf());
+        return handle_thread_ipc(&client, token, action).await;
+    }
+
+    let agent_id = agent.context("missing --agent for thread command")?;
+    ensure_agent_exists(paths, &agent_id)?;
+    let db = DbHandle::open(&paths.db_file())
+        .await
+        .context("open the Kairo database")?;
+
+    match action {
+        ThreadCommand::Add {
+            title,
+            priority,
+            entity,
+            next_step,
+            notes,
+        } => {
+            let id = db
+                .add_thread(NewThread {
+                    agent_id,
+                    title,
+                    priority: priority.into(),
+                    entity_id: entity,
+                    next_step,
+                    notes,
+                    now_ms: now_epoch_ms(),
+                })
+                .await
+                .context("open thread")?;
+            println!("id={id} status=open");
+        }
+        ThreadCommand::Update {
+            id,
+            title,
+            status,
+            priority,
+            entity,
+            next_step,
+            notes,
+        } => {
+            let updated = db
+                .update_thread(ThreadUpdate {
+                    agent_id,
+                    id: id.clone(),
+                    title,
+                    status: status.map(Into::into),
+                    priority: priority.map(Into::into),
+                    entity_id: entity,
+                    next_step,
+                    notes,
+                    now_ms: now_epoch_ms(),
+                })
+                .await
+                .context("update thread")?;
+            if !updated {
+                bail!("thread '{id}' not found");
+            }
+            println!("id={id} status=updated");
+        }
+        ThreadCommand::Close { id } => {
+            let closed = db
+                .close_thread(agent_id, id.clone(), now_epoch_ms())
+                .await
+                .context("close thread")?;
+            if !closed {
+                bail!("thread '{id}' not found or already closed");
+            }
+            println!("id={id} status=closed");
+        }
+        ThreadCommand::List { all, status, limit } => {
+            let status: Option<ThreadStatus> = status.map(Into::into);
+            let fetch_limit = if status.is_none() && !all {
+                limit.saturating_mul(4).max(limit)
+            } else {
+                limit
+            };
+            let threads = db
+                .list_threads(Some(agent_id), status, fetch_limit)
+                .await
+                .context("list threads")?;
+            print_threads(threads, all || status.is_some(), limit);
+        }
+    }
+    Ok(())
+}
+
+async fn handle_thread_ipc(
+    client: &IpcClient,
+    run_token: String,
+    action: ThreadCommand,
+) -> anyhow::Result<()> {
+    match action {
+        ThreadCommand::Add {
+            title,
+            priority,
+            entity,
+            next_step,
+            notes,
+        } => {
+            let data = ipc_request(
+                client,
+                IpcRequest::ThreadAdd {
+                    run_token,
+                    title,
+                    priority: priority.into(),
+                    entity_id: entity,
+                    next_step,
+                    notes,
+                },
+            )
+            .await?;
+            let id = data
+                .get("id")
+                .and_then(Value::as_str)
+                .context("thread id is missing from the IPC response")?;
+            println!("id={id} status=open");
+        }
+        ThreadCommand::Update {
+            id,
+            title,
+            status,
+            priority,
+            entity,
+            next_step,
+            notes,
+        } => {
+            let data = ipc_request(
+                client,
+                IpcRequest::ThreadUpdate {
+                    run_token,
+                    thread_id: id.clone(),
+                    title,
+                    status: status.map(Into::into),
+                    priority: priority.map(Into::into),
+                    entity_id: entity,
+                    next_step,
+                    notes,
+                },
+            )
+            .await?;
+            let updated = data.get("updated").and_then(Value::as_bool) == Some(true);
+            if !updated {
+                bail!("thread '{id}' was not updated");
+            }
+            println!("id={id} status=updated");
+        }
+        ThreadCommand::Close { id } => {
+            let data = ipc_request(
+                client,
+                IpcRequest::ThreadClose {
+                    run_token,
+                    thread_id: id.clone(),
+                },
+            )
+            .await?;
+            let closed = data.get("closed").and_then(Value::as_bool) == Some(true);
+            if !closed {
+                bail!("thread '{id}' was not closed");
+            }
+            println!("id={id} status=closed");
+        }
+        ThreadCommand::List { all, status, limit } => {
+            let status: Option<ThreadStatus> = status.map(Into::into);
+            let data = ipc_request(
+                client,
+                IpcRequest::ThreadList {
+                    run_token,
+                    status,
+                    limit,
+                },
+            )
+            .await?;
+            let threads: Vec<kairo_core::ThreadRecord> = serde_json::from_value(
+                data.get("threads")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!([])),
+            )
+            .context("invalid thread response")?;
+            print_threads(threads, all || status.is_some(), limit);
+        }
+    }
+    Ok(())
+}
+
+fn print_threads(threads: Vec<kairo_core::ThreadRecord>, include_done: bool, limit: usize) {
+    let threads = threads
+        .into_iter()
+        .filter(|thread| include_done || thread.status != ThreadStatus::Done)
+        .take(limit);
+    let mut printed = 0usize;
+    println!("ID  STATUS  PRIORITY  TITLE  NEXT_STEP");
+    for thread in threads {
+        printed += 1;
+        println!(
+            "{}  {}  {}  {}  {}",
+            thread.id,
+            thread.status,
+            thread.priority,
+            thread.title,
+            thread.next_step.as_deref().unwrap_or("-")
+        );
+    }
+    if printed == 0 {
+        println!("no threads");
+    }
+}
+
+async fn handle_watch_command(
+    paths: &KairoPaths,
+    socket_path: &std::path::Path,
+    explicit_run_token: Option<String>,
+    action: WatchCommand,
+) -> anyhow::Result<()> {
+    match action {
+        WatchCommand::Add {
+            agent,
+            id,
+            cmd,
+            every,
+            mode,
+            event_type,
+            entity,
+            reason,
+            active_hours,
+            emit_initial,
+        } => {
+            ensure_agent_exists(paths, &agent)?;
+            if cmd.trim().is_empty() {
+                bail!("watcher command cannot be empty");
+            }
+            let interval_secs = parse_duration_secs(&every)
+                .with_context(|| format!("parse watcher interval '{every}'"))?;
+            if interval_secs < 10 {
+                bail!("watcher interval must be at least 10s");
+            }
+            if let Some(active_hours) = active_hours.as_deref() {
+                parse_time_window(active_hours)
+                    .with_context(|| format!("parse watcher active hours '{active_hours}'"))?;
+            }
+            let interval_ms =
+                i64::try_from(interval_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+            let next_check_at = now_epoch_ms().saturating_add(interval_ms);
+            let db = DbHandle::open(&paths.db_file())
+                .await
+                .context("open the Kairo database")?;
+            let watcher = NewWatcher {
+                id,
+                agent_id: agent.clone(),
+                cmd,
+                interval_secs,
+                mode: mode.into(),
+                event_type,
+                entity_id: entity,
+                reason,
+                active_hours,
+                emit_initial,
+                next_check_at,
+            };
+            let id = db.add_watcher(watcher).await.context("add watcher")?;
+            agent_mgmt::reload_agents_best_effort(socket_path).await;
+            println!("id={id} agent={agent} status=watching");
+        }
+        WatchCommand::Remove { id } => {
+            if id.starts_with("cfg:") {
+                bail!("operator-configured watchers cannot be removed by an agent");
+            }
+            let db = DbHandle::open(&paths.db_file())
+                .await
+                .context("open the Kairo database")?;
+            let watcher = db
+                .list_watchers(None, false)
+                .await
+                .context("list watchers")?
+                .into_iter()
+                .find(|watcher| watcher.id == id)
+                .with_context(|| format!("watcher '{id}' not found"))?;
+            let removed = db
+                .remove_watcher(watcher.agent_id, id.clone())
+                .await
+                .context("remove watcher")?;
+            if !removed {
+                bail!("watcher '{id}' not found");
+            }
+            agent_mgmt::reload_agents_best_effort(socket_path).await;
+            println!("id={id} status=removed");
+        }
+        WatchCommand::List { agent, all } => {
+            let only_enabled = !all;
+            let token = explicit_run_token.or_else(|| {
+                env::var_os("KAIRO_RUN_TOKEN")
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .filter(|value| !value.is_empty())
+            });
+            if let Some(token) = token {
+                let client = IpcClient::new(socket_path.to_path_buf());
+                let data = ipc_request(
+                    &client,
+                    IpcRequest::WatchList {
+                        run_token: token,
+                        only_enabled,
+                    },
+                )
+                .await?;
+                let watchers: Vec<kairo_core::WatcherRecord> = serde_json::from_value(
+                    data.get("watchers")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!([])),
+                )
+                .context("invalid watcher response")?;
+                print_watchers(watchers);
+            } else {
+                let db = DbHandle::open(&paths.db_file())
+                    .await
+                    .context("open the Kairo database")?;
+                let watchers = db
+                    .list_watchers(agent, only_enabled)
+                    .await
+                    .context("list watchers")?;
+                print_watchers(watchers);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_watchers(watchers: Vec<kairo_core::WatcherRecord>) {
+    if watchers.is_empty() {
+        println!("no watchers");
+        return;
+    }
+    let now_ms = now_epoch_ms();
+    println!("ID  AGENT  EVERY  MODE  NEXT_CHECK  LAST  STATUS  REASON");
+    for watcher in watchers {
+        println!(
+            "{}  {}  {}s  {}  {}  {}  {}  {}",
+            watcher.id,
+            watcher.agent_id,
+            watcher.interval_secs,
+            watcher.mode,
+            format_local_timestamp(watcher.next_check_at, now_ms, &ScheduleTimezone::Local),
+            watcher.last_excerpt.as_deref().unwrap_or("-"),
+            if watcher.enabled {
+                "watching"
+            } else {
+                "paused"
+            },
+            watcher.reason.as_deref().unwrap_or(&watcher.event_type)
+        );
+    }
+}
+
+async fn handle_wake_driver_command(action: WakeDriverCommand) -> anyhow::Result<()> {
+    match action {
+        WakeDriverCommand::Opencode {
+            session,
+            agent,
+            event_type,
+            reason,
+        } => {
+            let event_type = driver_event_type(event_type);
+            let reason = driver_reason(reason);
+            wake::run_opencode_wake(&session, &agent, event_type.as_deref(), reason.as_deref())
+                .await
+        }
+        WakeDriverCommand::Tmux {
+            pane,
+            agent,
+            event_type,
+            reason,
+        } => {
+            let event_type = driver_event_type(event_type);
+            let reason = driver_reason(reason);
+            wake::run_tmux_wake(&pane, &agent, event_type.as_deref(), reason.as_deref()).await
+        }
+    }
+}
+
+fn driver_event_type(event_type: Option<String>) -> Option<String> {
+    event_type
+        .or_else(|| env::var("KAIRO_EVENT_TYPE").ok())
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn driver_reason(reason: Option<String>) -> Option<String> {
+    reason
+        .or_else(|| env::var("KAIRO_EVENT_REASON").ok())
+        .filter(|value| !value.trim().is_empty())
 }
 
 async fn handle_run_command(
@@ -820,11 +1364,33 @@ async fn handle_attach(
     as_json: bool,
 ) -> anyhow::Result<()> {
     let agent = load_agent_by_id(paths, &agent_id)?;
+    let explicit_wake = wake_cmd.filter(|cmd| !cmd.trim().is_empty());
+    let config_wake = agent
+        .session
+        .wake_cmd
+        .clone()
+        .filter(|command| !command.trim().is_empty());
+    let config_wake_has_priority =
+        agent.session.delivery == SessionDelivery::Wake && config_wake.is_some();
+    let (effective_wake_cmd, wake_label) = if explicit_wake.is_some() {
+        (explicit_wake, "custom".to_string())
+    } else if config_wake_has_priority {
+        (None, "config".to_string())
+    } else if let Some(detected) = wake::detect_host_wake_cmd(&agent_id) {
+        (
+            Some(detected.wake_cmd),
+            format!("auto({})", detected.driver),
+        )
+    } else if config_wake.is_some() {
+        (config_wake, "custom".to_string())
+    } else {
+        (None, "pull".to_string())
+    };
     let now_ms = now_epoch_ms();
     let attachment = SessionAttachment {
         agent_id: agent_id.clone(),
         session_pid: pid.or_else(agent_mgmt::detect_host_session_pid),
-        wake_cmd: wake_cmd.filter(|cmd| !cmd.trim().is_empty()),
+        wake_cmd: effective_wake_cmd,
         attached_at: now_ms,
         last_seen_at: now_ms,
     };
@@ -860,9 +1426,16 @@ async fn handle_attach(
         .count_pending_events(Some(agent_id.clone()))
         .await
         .context("count pending events")?;
-    let output =
-        agent_mgmt::build_attach_output(paths, &db, &agent, &attachment, pending_count, as_json)
-            .await?;
+    let output = agent_mgmt::build_attach_output(
+        paths,
+        &db,
+        &agent,
+        &attachment,
+        pending_count,
+        &wake_label,
+        as_json,
+    )
+    .await?;
     print!("{output}");
     if !output.ends_with('\n') {
         println!();
@@ -1068,6 +1641,18 @@ mod tests {
             vec!["agent", "delete", "example"],
             vec!["agent", "pause", "example"],
             vec!["agent", "resume", "example"],
+            vec![
+                "watch", "add", "example", "--cmd", "true", "--every", "10s", "--reason", "x",
+            ],
+            vec!["watch", "remove", "wat_1"],
+            vec![
+                "wake-driver",
+                "opencode",
+                "--session",
+                "session-1",
+                "--agent",
+                "example",
+            ],
         ] {
             assert!(
                 is_admin_command(&parse(&args).command),
@@ -1084,6 +1669,16 @@ mod tests {
             &parse(&["mem", "query", "hello"]).command
         ));
         assert!(!is_admin_command(&parse(&["schedule", "list"]).command));
+        assert!(!is_admin_command(&parse(&["watch", "list"]).command));
+        assert!(!is_admin_command(&parse(&["thread", "list"]).command));
+    }
+
+    #[test]
+    fn absolute_schedule_delay_rounds_up_to_the_next_second() {
+        assert_eq!(delay_secs_until(1_000_000, 1_000_000), 1);
+        assert_eq!(delay_secs_until(1_000_500, 1_000_000), 1);
+        assert_eq!(delay_secs_until(1_001_001, 1_000_000), 2);
+        assert_eq!(delay_secs_until(1_059_000, 1_000_000), 59);
     }
 
     #[test]

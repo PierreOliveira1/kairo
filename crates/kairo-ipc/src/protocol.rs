@@ -1,4 +1,4 @@
-use kairo_core::{MemoryKind, RunStatus};
+use kairo_core::{MemoryKind, RunStatus, ThreadPriority, ThreadStatus};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
@@ -31,6 +31,7 @@ pub enum IpcRequest {
         run_token: String,
         delay_secs: Option<u64>,
         cron_expr: Option<String>,
+        spec_json: Option<String>,
         entity_id: Option<String>,
         event_type: String,
         reason: String,
@@ -66,6 +67,37 @@ pub enum IpcRequest {
     DetachSession {
         agent_id: String,
     },
+    ThreadAdd {
+        run_token: String,
+        title: String,
+        priority: ThreadPriority,
+        entity_id: Option<String>,
+        next_step: Option<String>,
+        notes: Option<String>,
+    },
+    ThreadUpdate {
+        run_token: String,
+        thread_id: String,
+        title: Option<String>,
+        status: Option<ThreadStatus>,
+        priority: Option<ThreadPriority>,
+        entity_id: Option<String>,
+        next_step: Option<String>,
+        notes: Option<String>,
+    },
+    ThreadClose {
+        run_token: String,
+        thread_id: String,
+    },
+    ThreadList {
+        run_token: String,
+        status: Option<ThreadStatus>,
+        limit: usize,
+    },
+    WatchList {
+        run_token: String,
+        only_enabled: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,15 +131,77 @@ mod tests {
 
         let request = IpcRequest::ScheduleAdd {
             run_token: "rt_x".to_string(),
-            delay_secs: Some(30),
+            delay_secs: None,
             cron_expr: None,
+            spec_json: Some(r#"{"kind":"every","min_secs":60,"max_secs":120}"#.to_string()),
             entity_id: None,
-            event_type: "timer".to_string(),
+            event_type: "partner_checkin".to_string(),
             reason: "test".to_string(),
             payload_json: None,
         };
         let json = serde_json::to_string(&request).expect("serialize schedule");
         assert!(json.contains(r#""op":"schedule_add""#));
+        assert!(
+            json.contains(r#""spec_json":"{\"kind\":\"every\",\"min_secs\":60,\"max_secs\":120}""#)
+        );
+    }
+
+    #[test]
+    fn thread_requests_serialize_as_snake_case() {
+        let add = IpcRequest::ThreadAdd {
+            run_token: "rt_x".to_string(),
+            title: "Follow up".to_string(),
+            priority: ThreadPriority::High,
+            entity_id: Some("lead:1".to_string()),
+            next_step: Some("Send proposal".to_string()),
+            notes: None,
+        };
+        let json = serde_json::to_string(&add).expect("serialize thread add");
+        assert!(json.contains(r#""op":"thread_add""#));
+        assert!(json.contains(r#""priority":"high""#));
+
+        let update = IpcRequest::ThreadUpdate {
+            run_token: "rt_x".to_string(),
+            thread_id: "thr_1".to_string(),
+            title: None,
+            status: Some(ThreadStatus::Waiting),
+            priority: None,
+            entity_id: None,
+            next_step: Some("Review".to_string()),
+            notes: None,
+        };
+        let json = serde_json::to_string(&update).expect("serialize thread update");
+        assert!(json.contains(r#""op":"thread_update""#));
+        assert!(json.contains(r#""status":"waiting""#));
+
+        let close = IpcRequest::ThreadClose {
+            run_token: "rt_x".to_string(),
+            thread_id: "thr_1".to_string(),
+        };
+        assert!(serde_json::to_string(&close)
+            .expect("serialize thread close")
+            .contains(r#""op":"thread_close""#));
+
+        let list = IpcRequest::ThreadList {
+            run_token: "rt_x".to_string(),
+            status: Some(ThreadStatus::Open),
+            limit: 20,
+        };
+        let json = serde_json::to_string(&list).expect("serialize thread list");
+        assert!(json.contains(r#""op":"thread_list""#));
+        assert!(json.contains(r#""status":"open""#));
+        assert!(json.contains(r#""limit":20"#));
+    }
+
+    #[test]
+    fn watcher_requests_serialize_as_snake_case() {
+        let list = IpcRequest::WatchList {
+            run_token: "rt_x".to_string(),
+            only_enabled: true,
+        };
+        let json = serde_json::to_string(&list).expect("serialize watch list");
+        assert!(json.contains(r#""op":"watch_list""#));
+        assert!(json.contains(r#""only_enabled":true"#));
     }
 
     #[test]

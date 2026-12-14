@@ -341,8 +341,13 @@ fn example_agent_config_and_deploy_templates_are_session_first() {
     let agent = load_agent(&example.join("agent.toml")).expect("valid agent");
     assert_eq!(agent.agent.id, "growth-ops");
     assert!(agent.triage.as_ref().is_some_and(|triage| triage.enabled));
-    assert_eq!(agent.schedules.len(), 1);
-    assert_eq!(agent.schedules[0].id, "daily-pipeline-check");
+    assert_eq!(agent.agent.timezone.as_deref(), Some("local"));
+    assert_eq!(agent.session.lease_secs, 1_800);
+    assert_eq!(agent.schedules.len(), 2);
+    assert_eq!(agent.schedules[0].id, "pipeline-pulse");
+    assert_eq!(agent.schedules[1].id, "morning-focus");
+    assert_eq!(agent.watchers.len(), 1);
+    assert_eq!(agent.watchers[0].id, "lead-flow-health");
     assert_eq!(
         agent.effective_delivery(),
         kairo_core::SessionDelivery::Pull

@@ -77,13 +77,21 @@ impl Drop for KillProcessGroupOnDrop {
 }
 
 pub async fn wait_child_killing_group(
+    child: Child,
+    timeout: Duration,
+) -> std::io::Result<ChildProcessOutput> {
+    wait_child_killing_group_bounded(child, timeout, None).await
+}
+
+pub async fn wait_child_killing_group_bounded(
     mut child: Child,
     timeout: Duration,
+    max_output_bytes: Option<usize>,
 ) -> std::io::Result<ChildProcessOutput> {
     let pid = child.id();
     let guard = KillProcessGroupOnDrop::new(pid);
-    let stdout_task = spawn_reader(child.stdout.take());
-    let stderr_task = spawn_reader(child.stderr.take());
+    let stdout_task = spawn_reader(child.stdout.take(), max_output_bytes);
+    let stderr_task = spawn_reader(child.stderr.take(), max_output_bytes);
 
     match tokio::time::timeout(timeout, child.wait()).await {
         Ok(status) => {
@@ -119,7 +127,7 @@ struct PipeReader {
     buffer: Arc<Mutex<Vec<u8>>>,
 }
 
-fn spawn_reader<R>(pipe: Option<R>) -> Option<PipeReader>
+fn spawn_reader<R>(pipe: Option<R>, max_bytes: Option<usize>) -> Option<PipeReader>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
@@ -136,7 +144,15 @@ where
                 let mut guard = shared
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.extend_from_slice(&chunk[..read]);
+                match max_bytes {
+                    Some(limit) => {
+                        let remaining = limit.saturating_sub(guard.len());
+                        if remaining > 0 {
+                            guard.extend_from_slice(&chunk[..read.min(remaining)]);
+                        }
+                    }
+                    None => guard.extend_from_slice(&chunk[..read]),
+                }
             }
             Ok(())
         });
@@ -350,12 +366,30 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_reader_caps_a_large_streaming_output() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "head -c 5000000 /dev/zero | tr '\\0' a"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = cmd.spawn().expect("start bounded output");
+
+        let output =
+            wait_child_killing_group_bounded(child, Duration::from_secs(10), Some(16 * 1024))
+                .await
+                .expect("wait for bounded output");
+
+        assert_eq!(output.exit_code, Some(0));
+        assert_eq!(output.stdout.len(), 16 * 1024);
+    }
+
     #[tokio::test]
     async fn collect_reader_preserves_partial_output_when_pipe_never_closes() {
         use tokio::io::AsyncWriteExt;
 
         let (mut writer, reader) = tokio::io::duplex(256);
-        let task = spawn_reader(Some(reader));
+        let task = spawn_reader(Some(reader), None);
         writer
             .write_all(b"usage-line\n")
             .await

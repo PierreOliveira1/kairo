@@ -25,11 +25,12 @@ const AGENT_TOML: &str = r#"[agent]
 id = "example"
 mode = "active"
 workspace = "workspaces/example"
+timezone = "local"
 skills = ["skills/core-always-on.md", "skills/memory-hygiene.md"]
 
 [session]
 delivery = "pull"
-lease_secs = 300
+lease_secs = 1800
 
 [budget]
 max_usd_per_day = 10.0

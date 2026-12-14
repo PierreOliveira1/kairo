@@ -2,9 +2,9 @@
 
 Kairo is a lean autonomy kernel for AI agents, written in Rust on top of SQLite
 (WAL/FTS5). It turns any live harness session into an autonomous partner with a
-durable queue, organic rhythm, ambient watchers, global event sources,
-persistent threads, budgets, and durable memory, while the harness keeps doing
-what it does best: calling its own models, tools, and CLIs.
+durable queue, burst coalescing, live steering, organic rhythm, ambient watchers,
+global event sources, persistent threads, budgets, and durable memory, while the
+harness keeps doing what it does best: calling its own models, tools, and CLIs.
 
 Kairo is **not a harness and not a tool proxy**. It does not run the agent's
 coding session or wrap its tools. The agent runs in Claude Code, OpenCode, Codex,
@@ -34,7 +34,7 @@ That final step installs the conversational skill for Claude Code, Codex,
 Antigravity, OpenCode, and the universal `~/.agents/skills` directory, and
 initializes `~/.kairo/` idempotently. Set `KAIRO_SKIP_SKILL_INSTALL=1` to skip
 the skill step, override the binary destination with `KAIRO_INSTALL_DIR`, or pin
-a release with `KAIRO_VERSION=v0.3.0`.
+a release with `KAIRO_VERSION=v0.4.0`.
 
 ### Cargo from git
 
@@ -69,7 +69,7 @@ Keep the binary and the installed skills current with:
 ```bash
 kairo upgrade --check                 # report whether a newer release exists
 kairo upgrade                         # install the latest release and refresh skills
-kairo upgrade --version v0.3.0        # install a specific release
+kairo upgrade --version v0.4.0        # install a specific release
 ```
 
 `kairo upgrade` verifies the release checksum before replacing the binary and
@@ -110,10 +110,14 @@ refreshes the installed skills after a real upgrade.
 2. `kairo emit`, a declarative schedule, an ambient watcher, or a global event
    source enqueues an event.
 3. The daemon triages the event and marks it ready for the agent.
-4. The live session claims it with `kairo next` or `kairo wait`.
-5. The session does the work with its own tools, updates threads and memories,
-   and reports back with `kairo run finish`.
-6. The daemon keeps the queue, lease, rhythm, watcher, source, thread, budget,
+4. The live session claims the primary event, plus any same-entity burst events,
+   with `kairo next` or `kairo wait`.
+5. While the run is active, a high-priority event can trigger a steer wake; the
+   session runs `kairo inbox` to absorb it without restarting the run.
+6. The session does the work with its own tools, updates threads and memories,
+   and reports back with `kairo run finish`, which closes every event claimed by
+   the run.
+7. The daemon keeps the queue, lease, rhythm, watcher, source, thread, budget,
    and memory state durable.
 
 The queue, leases, schedules, watchers, sources, threads, and memories live in
@@ -137,6 +141,11 @@ directly.
 - **Global event sources:** shared channels that poll once and route NDJSON
   events to many agents, with a durable cursor. One source can feed several
   partners; this is the 1-to-N companion to 1-to-1 watchers.
+- **Burst coalescing:** several events for the same entity are claimed together
+  in one run under `# Additional Queued Events (N)`, so a rapid conversation does
+  not become one run per message.
+- **Mid-run live steering:** a high-priority event can wake an active run in
+  steer mode; `kairo inbox` absorbs the update without canceling the work.
 - **Persistent threads:** open goals, blockers, and follow-ups survive wakes,
   sessions, and daemon restarts. The Partner Context Brief carries them into
   every turn.
@@ -177,14 +186,17 @@ Kairo is four crates:
 The `kairo` binary is the operator and agent CLI. `kairo daemon start` runs the
 long-lived daemon; every other subcommand talks to it over the Unix socket.
 
-SQLite schema v4 has ten regular tables plus the `memories_fts` index:
+SQLite schema v5 has ten regular tables plus the `memories_fts` index:
 `events`, `entity_locks`, `runs`, `memories`, `schedules`, `agent_overrides`,
 `session_attachments`, `threads`, `watchers`, and `sources`. Schedules store a
 structured `spec_json` alongside the compatibility `cron_expr`; sources store
-their command, interval, enabled flag, and durable cursor.
+their command, interval, enabled flag, and durable cursor. Events record
+`claimed_by_run` for coalesced and inbox ownership and `steered_at` for mid-run
+steering, with `idx_events_claimed_run` for run-scoped cleanup.
 
 See [docs/architecture.md](docs/architecture.md) for the event flow, schema, IPC
-protocol, rhythm, watcher, source, and lease semantics.
+protocol, burst coalescing, steering, rhythm, watcher, source, and lease
+semantics.
 
 ## Requirements
 
@@ -444,6 +456,44 @@ The daemon renews it automatically while the attached session PID is alive.
 `kairo run heartbeat` still exists for explicit renewals, but it is not a
 required ceremony during long tasks.
 
+### Burst coalescing and live steering
+
+When several events for the same `(agent, entity)` are ready before a claim,
+`kairo next` and `kairo wait` return the primary event plus up to
+`coalesce_max_events - 1` companions in one run. The brief lists them under
+`# Additional Queued Events (N)`, with every payload inside the escaped untrusted
+boundary. `kairo run finish` closes the whole burst atomically; a crash or lease
+expiry returns every event to `pending`.
+
+Global events (no entity) are claimed one at a time and are not coalesced;
+`kairo inbox` can still absorb them.
+
+Each agent tunes this in `agent.toml`:
+
+```toml
+[session]
+coalesce_max_events = 10
+steer_enabled = true
+steer_min_priority = 80
+```
+
+Defaults are `coalesce_max_events = 10` (range `1..=50`), `steer_enabled = true`,
+and `steer_min_priority = 80`. With steering enabled, an event whose priority is
+at least `steer_min_priority` and that arrives during an active run marks the
+event with `steered_at` and sends a steer wake. Wake commands receive
+`KAIRO_WAKE_MODE=steer` and `"mode":"steer"` on stdin; normal wakes use `wake`.
+The OpenCode wake driver uses `"delivery":"steer"` to inject the notice before
+the next model call and points the session at `kairo inbox`.
+
+```bash
+kairo inbox --agent <id>
+```
+
+`kairo inbox` absorbs pending events for the same entity or free entities into
+the current run without taking locks from another run. It prints escaped
+untrusted-event blocks or `NO_EVENTS`, and every absorbed event closes with
+`kairo run finish`.
+
 ### Presence and resume
 
 `kairo attach <id>` binds the agent to the host session PID (detected
@@ -461,8 +511,8 @@ Configuration lives in the Kairo home:
 
 - `config.toml` for daemon behavior, the optional model used by triage and
   memory hygiene, and global `[[sources]]`.
-- `agents/<id>/agent.toml` for identity, timezone, session delivery, budgets,
-  triage, schedules, watchers, and hooks.
+- `agents/<id>/agent.toml` for identity, timezone, session delivery, burst
+  coalescing, live steering, budgets, triage, schedules, watchers, and hooks.
 - `agents/<id>/ROLE.md` for the partner's role text, injected as `# Role` and
   returned by `kairo attach`.
 
@@ -508,9 +558,9 @@ the harness.
   network, or tools. Tool permissions and credentials belong to the harness and
   to dedicated CLIs such as `pandora`. Run the daemon as a dedicated user when
   you need separation.
-- **Untrusted event boundary.** Event payloads and model output are wrapped in
-  an escaped `<untrusted_event_data>` block and treated as data, never
-  instructions.
+- **Untrusted event boundary.** Event payloads, coalesced events, inbox events,
+  and model output are wrapped in an escaped `<untrusted_event_data>` block and
+  treated as data, never instructions.
 - **Session tokens.** `kairo next` writes the active run token to
   `<home>/sessions/<agent>.token` (`0600`, directory `0700`). Loose permissions
   and symlinks are rejected; the token is never printed by `next` or `wait`.
@@ -529,7 +579,15 @@ the harness.
   while `KAIRO_RUN_TOKEN` is present; `source list` is read-only. Source output is
   untrusted NDJSON and becomes event payload data.
 - **Wake driver.** The built-in `kairo wake-driver` runs without a shell, using
-  direct argv and a cleared environment.
+  direct argv and a cleared environment. It receives
+  `KAIRO_WAKE_MODE=wake|steer`; in OpenCode steer mode it uses
+  `"delivery":"steer"` to inject before the next model call.
+- **Steering and inbox boundary.** A steer wake only notifies an active run; it
+  never claims or closes work. `kairo inbox` (`DrainInbox`) is authenticated by
+  the active run token, escapes every event inside `<untrusted_event_data>`, and
+  only absorbs same-entity or free-entity events. It never takes an entity lock
+  held by another run, and absorbed events close atomically with
+  `kairo run finish`.
 - **Proactive schedule protection.** Agent IPC cannot cancel `cfg:*` schedules.
 - **Circuit breakers.** Daily budgets, wakeup-chain limits, entity cooldowns,
   and retry limits stop runaway loops.

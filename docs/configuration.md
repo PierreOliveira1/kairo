@@ -13,13 +13,15 @@ Kairo reads two TOML sources from the Kairo home:
 ├── workspaces/
 ├── sessions/
 │   └── <agent-id>.token     # 0600, written by kairo next/wait
-├── kairo.db                 # schema v4
+├── kairo.db                 # schema v5
 └── daemon.sock
 ```
 
 `kairo init` and `kairo install` create a working `config.toml` and
 `agents/example/agent.toml` without overwriting existing files. The daemon does
 not start with invalid configuration: loading is strict and errors are surfaced.
+Schema v5 stores `events.claimed_by_run` and `events.steered_at` for coalesced
+and steered events, with `idx_events_claimed_run`.
 
 ## `config.toml`
 
@@ -196,7 +198,7 @@ The daily budget window starts at UTC midnight. A violation fires
 `max_wakeups_chain` limits schedule-created and agent-created follow-ups;
 declarative config schedules use `wakeup_depth = 0` and do not consume it.
 
-### Session delivery
+### Session behavior
 
 ```toml
 [session]
@@ -204,6 +206,9 @@ delivery = "pull"
 lease_secs = 1800
 wake_cooldown_secs = 10
 require_attach = true
+coalesce_max_events = 10
+steer_enabled = true
+steer_min_priority = 80
 # Required only for delivery = "wake" when no attach override is used:
 # wake_cmd = "tmux send-keys -t kairo 'kairo next --agent {{agent_id}}' Enter"
 ```
@@ -215,6 +220,9 @@ require_attach = true
 | `wake_cooldown_secs` | no | `10` | Minimum seconds between wake commands for the same agent |
 | `lease_secs` | no | `1800` | Session lease in seconds; must be within `10..=86400` |
 | `require_attach` | no | `false` | When true, the agent is `offline` without a live attachment |
+| `coalesce_max_events` | no | `10` | Maximum events claimed together for one entity; `1..=50` |
+| `steer_enabled` | no | `true` | Allow a high-priority event to steer an active run |
+| `steer_min_priority` | no | `80` | Minimum event priority for a steer wake |
 
 `kairo attach <id>` chooses the wake channel in this order: `--wake-cmd`; a
 `session.wake_cmd` already configured in `agent.toml` with `delivery = "wake"`
@@ -226,6 +234,35 @@ possible.
 The daemon renews the lease automatically while the attached session PID is
 alive. `kairo run heartbeat` remains available for explicit renewal, but it is not
 required during long tasks.
+
+Wake commands receive `KAIRO_WAKE_MODE=wake` for a normal wake and
+`KAIRO_WAKE_MODE=steer` for a steer wake; the JSON on stdin carries the same
+`"mode"`.
+
+### Burst coalescing and live steering
+
+`kairo next` and `kairo wait` claim the primary event plus up to
+`coalesce_max_events - 1` additional ready events for the same `(agent, entity)`.
+The brief lists the companions under `# Additional Queued Events (N)`, with each
+payload inside the escaped untrusted event boundary. `kairo run finish` closes
+the whole group atomically; a crash or lease expiry returns every claimed event
+to `pending`.
+
+Global events (no entity) are claimed one at a time and are not coalesced;
+`kairo inbox` can still absorb them.
+
+With `steer_enabled = true`, an event whose priority is at least
+`steer_min_priority` and that arrives during an active run is marked with
+`steered_at` and sends a steer wake instead of waiting for the run to end. The
+OpenCode wake driver uses `"delivery":"steer"` to inject the notice before the
+next model call and points the session at `kairo inbox`.
+
+`kairo inbox --agent <id> [--json]` uses the active run token and the
+`DrainInbox` IPC request to absorb pending events for the same entity or free
+entities into the current run. It never takes a lock held by another run. Text
+output contains escaped event blocks or `NO_EVENTS`; every absorbed event closes
+atomically with `kairo run finish`. With `steer_enabled = false`, a
+high-priority event stays queued for the next claim.
 
 ### Schedules
 

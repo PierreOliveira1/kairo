@@ -11,6 +11,7 @@ Assets:
 - the SQLite database (`kairo.db`) with events, leases, runs, memories,
   schedules, watchers, sources, threads, agent overrides, and session
   attachments;
+- ownership of claimed events and entity locks for the active run;
 - session tokens in `<home>/sessions/`;
 - the integrity of the event queue and the correctness of budgets and
   circuit breakers;
@@ -24,6 +25,7 @@ Adversaries and untrusted inputs:
 - a model that returns an unexpected triage decision or summary;
 - an agent that tries to cancel operator-configured schedules, watchers, or
   sources;
+- an agent or caller that tries to drain events owned by another run;
 - a caller attempting to reach the daemon IPC without a valid run token.
 
 Trusted:
@@ -42,9 +44,9 @@ vendor, or a malicious same-UID process with unrestricted filesystem access.
 Kairo is a small autonomy kernel. It protects the queue, leases, schedules,
 budgets, and memories; it does not take over the harness.
 
-- **Untrusted event boundary.** Event data and model output are wrapped in an
-  escaped `<untrusted_event_data>` block and treated as data, never
-  instructions.
+- **Untrusted event boundary.** Primary event data, coalesced events, inbox
+  events, and model output are wrapped in an escaped `<untrusted_event_data>`
+  block and treated as data, never instructions.
 - **Session tokens.** Tokens are `0600` inside a `0700` directory, are rejected
   when the path is a symlink or permissions are loose, and are never printed by
   `kairo next` or `kairo wait`.
@@ -67,7 +69,17 @@ budgets, and memories; it does not take over the harness.
   `source remove` are blocked while `KAIRO_RUN_TOKEN` is present; `source list`
   is read-only.
 - **Wake driver.** The built-in `kairo wake-driver` runs direct argv without a
-  shell and with a cleared environment.
+  shell and with a cleared environment. It receives
+  `KAIRO_WAKE_MODE=wake|steer`; in OpenCode steer mode it uses
+  `"delivery":"steer"` to inject before the next model call.
+- **Steering and inbox boundary.** A steer wake is enabled only by
+  `session.steer_enabled` and `priority >= session.steer_min_priority`; it
+  notifies an active run and never claims or closes work. `kairo inbox`
+  (`DrainInbox`) requires the active run token, returns only blocks escaped
+  inside `<untrusted_event_data>`, and absorbs only same-entity or free-entity
+  events. It never takes an entity lock held by another run. Absorbed events
+  close atomically with the run or return to `pending` on failure or lease
+  expiry.
 - **Watcher operator boundary.** `watch add` and `watch remove` are blocked while
   `KAIRO_RUN_TOKEN` is present; `watch list` is read-only.
 - **Schedule integrity.** Agent IPC cannot cancel a `cfg:*` schedule.
@@ -185,9 +197,9 @@ are operator configuration in `agent.toml` or `config.toml`, never agent output.
   stream. Their NDJSON output is data, never shell input.
 - `wake_cmd` receives only `{{agent_id}}` as a substituted value. Event
   metadata arrives through `KAIRO_AGENT_ID`, `KAIRO_EVENT_ID`,
-  `KAIRO_EVENT_TYPE`, `KAIRO_ENTITY_ID`, `KAIRO_PENDING_COUNT`, `KAIRO_HOME`,
-  and `KAIRO_SOCKET`, plus the event JSON on stdin. Untrusted fields are never
-  interpolated into the command.
+  `KAIRO_EVENT_TYPE`, `KAIRO_ENTITY_ID`, `KAIRO_PENDING_COUNT`,
+  `KAIRO_WAKE_MODE`, `KAIRO_HOME`, and `KAIRO_SOCKET`, plus the event JSON on
+  stdin. Untrusted fields are never interpolated into the command.
 - Wake commands are dispatched asynchronously, at most one in flight per agent,
   and are killed after 15 seconds. They must return quickly.
 - The built-in `kairo wake-driver` uses direct argv, not a shell, and runs with a
@@ -242,6 +254,9 @@ global memory.
 - One NDJSON request and one response per connection, maximum 1 MiB per line.
 - Each agent request carries a run token. The daemon authorizes the token
   against the active run and revokes it when the run ends or the lease expires.
+- `DrainInbox` is authorized against the active run. It can absorb only pending
+  events for the same entity or free entities, never events locked or claimed by
+  another run, and it never takes another run's entity lock.
 - Invalid tokens return `unauthorized`; malformed or oversized lines return
   protocol errors without stopping the server.
 - On shutdown, the server removes only the socket inode it created.
@@ -266,5 +281,7 @@ global memory.
 - Threads, watchers, sources, schedules, and attachments are durable SQLite
   state. Back up the database to preserve them. Source cursors are only as safe
   as the source command that produces them.
+- Coalescing and steering do not change the trust boundary: every payload from
+  `# Additional Queued Events` or `kairo inbox` remains untrusted event data.
 - Windows is not supported; the IPC transport and process-group handling are
   Unix-specific.

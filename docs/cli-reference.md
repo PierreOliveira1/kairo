@@ -14,10 +14,10 @@ socket.
 
 `--help` and `--version` are provided by `clap`.
 
-`--agent <AGENT_ID>` is not global: `next`, `wait`, `mem`, `schedule`, `run`,
-`thread`, and `attach` use it to resolve `<home>/sessions/<AGENT_ID>.token`. If
-`KAIRO_RUN_TOKEN` is set, it always wins, `--agent` is ignored, and `next`,
-`wait`, and admin commands are blocked.
+`--agent <AGENT_ID>` is not global: `next`, `wait`, `inbox`, `mem`, `schedule`,
+`run`, `thread`, and `attach` use it to resolve
+`<home>/sessions/<AGENT_ID>.token`. If `KAIRO_RUN_TOKEN` is set, it always wins,
+`--agent` is ignored, and `next`, `wait`, and admin commands are blocked.
 
 ## Admin command gate
 
@@ -136,11 +136,13 @@ Output: `id=<event_id> status=queued` or `status=deduplicated`.
 kairo next --agent <AGENT_ID> [--json]
 ```
 
-Non-blocking claim of the next ready event for a live session. It requires a
-live daemon.
+Non-blocking claim of the next ready event (and any same-entity burst) for a
+live session. It requires a live daemon.
 
 - If nothing is ready, prints `NO_EVENTS` and exits `0`.
-- Otherwise it claims the event, writes the session token to
+- Otherwise it claims the primary event plus up to
+  `session.coalesce_max_events - 1` additional ready events for the same
+  `(agent, entity)`, writes the session token to
   `<home>/sessions/<AGENT_ID>.token` (`0600`, directory `0700`), and prints the
   run id, agent, lease, and the full Partner Context Brief. The token is never
   printed. With `--json`, the same data is printed as a JSON object without the
@@ -149,6 +151,9 @@ live daemon.
   extend the previous lease. Close the previous run with
   `kairo run finish --agent <AGENT_ID> --status done|waiting|escalated --summary "<handoff>"`
   before claiming another event.
+
+Global events (no entity) are claimed one at a time and are not coalesced;
+`kairo inbox` can still absorb them.
 
 The claim uses `session.lease_secs` (default `1800`). The daemon renews it while
 the attached session PID is alive.
@@ -164,11 +169,26 @@ ready and then claims it with the same output and token behavior. `--timeout`
 defaults to `60` seconds, with a maximum of `3600` seconds. On timeout it prints
 `NO_EVENTS` and exits `0`.
 
-`kairo wait` has the same `active_run_exists` behavior as `next`.
+`kairo wait` has the same `active_run_exists` and entity-coalescing behavior as
+`next`.
 
-`mem`, `schedule`, `run`, and `thread` are agent commands: they require a live
-daemon and a valid run token (an explicit `KAIRO_RUN_TOKEN`, or `--agent` to read
-the session token). They never open SQLite directly.
+### `kairo inbox`
+
+```
+kairo inbox --agent <AGENT_ID> [--json]
+```
+
+Absorbs pending events into the active run without creating a new run. It
+requires the active run token. The daemon returns events for the same entity as
+the claimed event and events whose entity is free, never taking a lock held by
+another run. Text output prints escaped untrusted-event blocks, or `NO_EVENTS`
+when nothing is available; `--json` prints the same result as JSON. Every event
+absorbed by `inbox` closes atomically with `kairo run finish`. Served by the
+`DrainInbox` IPC request.
+
+`inbox`, `mem`, `schedule`, `run`, and `thread` are agent commands: they require
+a live daemon and a valid run token (an explicit `KAIRO_RUN_TOKEN`, or `--agent`
+to read the session token). They never open SQLite directly.
 
 ### `kairo mem query`
 
@@ -269,11 +289,12 @@ kairo run finish [--agent <AGENT_ID>]
                  --status <done|waiting|escalated> --summary <SUMMARY>
 ```
 
-Completes the current run. In a session, the run is completed in SQLite
-immediately, the entity lock is released, the session token file is removed, and
-the command prints `run_id=<id> status=<status> more_events=<n>`. A positive
-`more_events` invites another `kairo next`. This is also how a session clears
-`active_run_exists`.
+Completes the current run. In a session, the run and every event claimed by it
+are completed in SQLite immediately, the entity lock is released, the session
+token file is removed, and the command prints
+`run_id=<id> status=<status> more_events=<n>`. A positive `more_events` invites
+another `kairo next`. This is also how a session clears `active_run_exists`. A
+crash or lease expiry returns every claimed event to `pending`.
 
 The summary is whitespace-normalized and limited to 300 characters.
 
@@ -355,7 +376,13 @@ The command chooses the wake channel in this order:
    in the current directory, or tmux (`wake=auto(...)`);
 4. otherwise `wake=pull`, and the session uses `kairo wait`.
 
-The selected channel uses the built-in `kairo wake-driver` without a shell.
+The selected channel uses the built-in `kairo wake-driver` without a shell. Wake
+commands receive `KAIRO_WAKE_MODE=wake` for a normal wake and `steer` for a
+high-priority event that arrives during an active run when `session.steer_enabled`
+is true and `priority >= session.steer_min_priority`; stdin JSON carries the
+same `"mode"`. `kairo wake-driver opencode` uses `"delivery":"steer"` in that
+mode, injecting before the next model call and pointing the session at
+`kairo inbox`.
 
 The command returns the Partner Context Brief plus the resume package:
 
@@ -516,7 +543,9 @@ Costs are printed with six decimal places.
 - `# Recent Memories`: recent durable memories;
 - `# Active Watchers & Rhythm`: enabled watchers and upcoming pulses;
 - `# Skill Catalog`: configured skill files;
-- `# Event`: the claimed event and its untrusted payload.
+- `# Event`: the primary claimed event and its untrusted payload;
+- `# Additional Queued Events (N)`: coalesced events for the same entity, each
+  with its untrusted payload.
 
 ## Exit codes
 
@@ -538,6 +567,7 @@ Costs are printed with six decimal places.
 | `KAIRO_EVENT_TYPE` | wake command | Event type |
 | `KAIRO_ENTITY_ID` | wake command | Entity id, when scoped |
 | `KAIRO_PENDING_COUNT` | wake command | Ready events for the agent at wake time |
+| `KAIRO_WAKE_MODE` | wake command | `wake` for a normal wake, `steer` for an active-run steer |
 
 `[llm].api_key_env` names an additional daemon environment variable, for example
 `OPENAI_API_KEY`. Its name must not start with `KAIRO_`.

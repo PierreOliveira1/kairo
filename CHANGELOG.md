@@ -5,6 +5,58 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-14
+
+Kairo handles bursts and mid-run updates without restarting a session. Events
+for the same entity coalesce into one run, and high-priority events can steer an
+active run through `kairo inbox`.
+
+### Added
+
+#### Burst coalescing
+
+- `[session].coalesce_max_events` in `agent.toml` (default `10`, range
+  `1..=50`).
+- `kairo next` and `kairo wait` claim the primary event plus up to
+  `coalesce_max_events - 1` additional events for the same `(agent, entity)`.
+- The Partner Context Brief lists companions under
+  `# Additional Queued Events (N)`, with every payload inside the escaped
+  untrusted event boundary.
+- `kairo run finish` closes the whole burst atomically. A crash or lease expiry
+  returns every event to `pending`.
+- Global events (no entity) are claimed one at a time and are not coalesced;
+  `kairo inbox` can still absorb them.
+
+#### Mid-run live steering
+
+- `[session].steer_enabled` (default `true`) and
+  `[session].steer_min_priority` (default `80`).
+- A high-priority event (`priority >= steer_min_priority`) that arrives during
+  an active run is marked with `steered_at` and triggers a steer wake instead of
+  waiting for the run to end.
+- Wake commands receive `KAIRO_WAKE_MODE=wake` for a normal wake and
+  `KAIRO_WAKE_MODE=steer` for a steer wake; the stdin JSON carries the same
+  `"mode"`.
+- `kairo wake-driver opencode` uses `"delivery": "steer"` when the mode is
+  `steer`, injecting the notice before the next model call and instructing the
+  session to run `kairo inbox`.
+- `kairo inbox --agent <id> [--json]` (IPC `DrainInbox`) absorbs pending events
+  for the same entity or free entities into the active run, without taking locks
+  held by another run. It returns escaped untrusted event blocks or `NO_EVENTS`.
+- Absorbed events close atomically with `kairo run finish`; a failed or expired
+  run returns them to `pending`.
+
+#### Storage
+
+- SQLite schema v5 adds `events.claimed_by_run` and `events.steered_at`, plus
+  `idx_events_claimed_run`.
+
+#### Documentation
+
+- Documented burst coalescing, steer wakes, `kairo inbox`, `DrainInbox`, and the
+  v5 queue schema across the README, architecture, configuration, CLI, security,
+  and skills.
+
 ## [0.3.0] - 2026-12-14
 
 Kairo becomes a generic multi-agent event router. Global sources poll shared

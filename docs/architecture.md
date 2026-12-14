@@ -49,7 +49,10 @@ wins for that attachment.
 - `# Recent Memories`: recent durable memories for the agent and entity;
 - `# Active Watchers & Rhythm`: enabled watchers and upcoming rhythmic pulses;
 - `# Skill Catalog`: configured skill files and descriptions;
-- `# Event`: the claimed event, with payload inside the escaped untrusted block.
+- `# Event`: the primary claimed event, with payload inside the escaped untrusted
+  block;
+- `# Additional Queued Events (N)`: coalesced events from the same entity, each
+  payload inside the escaped untrusted block.
 
 The brief is assembled by the daemon, so every wake starts with the same working
 state even if the harness session restarted.
@@ -59,26 +62,41 @@ state even if the harness session restarted.
 1. `kairo next --agent <id>` sends a non-blocking claim to the daemon.
    `kairo wait` is the blocking variant: it returns as soon as an event, timer, or
    watcher trigger is ready, and claims it exactly like `next`.
-2. Inside `BEGIN IMMEDIATE`, the daemon claims one ready event, creates the
-   entity lock with `session.lease_secs`, opens an `execute` run, and returns
-   the Partner Context Brief.
+2. Inside `BEGIN IMMEDIATE`, the daemon claims one primary ready event plus up to
+   `session.coalesce_max_events - 1` additional ready events for the same
+   `(agent, entity)`, creates the entity lock with `session.lease_secs`, opens an
+   `execute` run, and returns the Partner Context Brief.
 3. The CLI writes `<home>/sessions/<agent_id>.token` atomically with mode
-   `0600` in a `0700` directory. Later memory, schedule, thread, and finish calls
-   resolve that token through `--agent`.
+   `0600` in a `0700` directory. Later inbox, memory, schedule, thread, and
+   finish calls resolve that token through `--agent`.
 4. Every session IPC renews the lease. The daemon also keeps the lease alive
    automatically while the attached session PID is alive. `kairo run heartbeat`
    remains available for explicit renewal. If renewal fails, the daemon revokes
    the token and rejects further calls with `lease_expired`.
-5. `kairo run finish` completes the run in SQLite immediately, releases the
-   entity lock, removes the token file, fires the completion hooks, and reports
-   `more_events`. A positive count means another event is ready, so the session
-   can loop back to `kairo next`.
+5. `kairo run finish` completes the run and every event claimed by it in SQLite
+   immediately, releases the entity lock, removes the token file, fires the
+   completion hooks, and reports `more_events`. A positive count means another
+   event is ready, so the session can loop back to `kairo next`.
 6. If the session dies without finishing, the lease expires and the next claim
-   recovers it like any other crashed run.
+   recovers it like any other crashed run; every event claimed by the run returns
+   to `pending`.
 
 A session can have only one active run. A second claim returns
 `active_run_exists` and does not extend the previous lease; the session must
 finish the previous run first.
+
+### Burst coalescing
+
+When several ready events share the same `(agent, entity)` before a claim, the
+claim takes the primary event and up to `session.coalesce_max_events - 1`
+companions. `coalesce_max_events` defaults to `10` and accepts `1..=50`; `1`
+disables companion claims. Every member records `claimed_by_run`, appears under
+`# Additional Queued Events (N)`, and is escaped like the primary event.
+`kairo run finish` closes the whole group atomically. A crash or lease expiry
+returns every event claimed by the run to `pending`.
+
+Global events (no entity) are claimed one at a time and are not coalesced;
+`kairo inbox` can still absorb them.
 
 ### Presence and resume
 
@@ -122,13 +140,17 @@ be polled. It wakes only when all of these hold:
 
 - an event is ready (`triaged = 1`) and not locked;
 - the agent is not paused or offline;
-- no session run is active for the agent;
+- no session run is active for the agent, except for a steer wake;
 - `wake_cooldown_secs` has elapsed since the previous wake.
 
-The wake does not claim the event; the woken session claims it with
-`kairo next`. The daemon dispatches the wake asynchronously: a slow command never
-blocks the daemon loop or other agents, and each agent has at most one wake in
-flight. The command is killed after 15 seconds.
+The wake does not claim the event. A normal woken session claims it with
+`kairo next`; a steer wake absorbs it with `kairo inbox`. The daemon dispatches
+the wake asynchronously: a slow command never blocks the daemon loop or other
+agents, and each agent has at most one wake in flight. The command is killed
+after 15 seconds.
+
+Wake commands receive `KAIRO_WAKE_MODE=wake` and `"mode":"wake"` on stdin for a
+normal wake. A steer wake uses `steer` instead; see below.
 
 `kairo wake-driver` is a built-in helper that delivers a direct argv wake to
 OpenCode or tmux without a shell. A custom `session.wake_cmd` is operator
@@ -137,12 +159,32 @@ configuration and runs through `/bin/sh -c` with these constraints:
 - only `{{agent_id}}` is substituted, and the value must match
   `^[A-Za-z0-9_-]{1,64}$`;
 - event metadata is passed through `KAIRO_AGENT_ID`, `KAIRO_EVENT_ID`,
-  `KAIRO_EVENT_TYPE`, `KAIRO_ENTITY_ID`, `KAIRO_PENDING_COUNT`, `KAIRO_HOME`,
-  and `KAIRO_SOCKET`, plus the event JSON on stdin;
+  `KAIRO_EVENT_TYPE`, `KAIRO_ENTITY_ID`, `KAIRO_PENDING_COUNT`,
+  `KAIRO_WAKE_MODE`, `KAIRO_HOME`, and `KAIRO_SOCKET`, plus the event JSON on
+  stdin;
 - `event_type`, `entity_id`, and `payload_json` are never interpolated into the
   shell command;
 - the child runs with a cleared environment, its own process group, and a
   15-second cap; the group is killed when the command finishes or times out.
+
+### Mid-run live steering
+
+With `session.steer_enabled = true` (the default), an event whose priority is at
+least `session.steer_min_priority` (default `80`) and that arrives while the
+agent has an active run is marked with `steered_at` and dispatches a steer wake
+instead of waiting for the run to end. The wake does not claim the event.
+
+The wake command receives `KAIRO_WAKE_MODE=steer` and `"mode":"steer"` on stdin.
+`kairo wake-driver opencode` uses `"delivery":"steer"` in that mode, injecting
+the notice before the next model call even in the middle of a task, and points
+the session at `kairo inbox`.
+
+`kairo inbox --agent <id>` uses the active run token and the `DrainInbox` IPC
+request to absorb pending events for the same entity or for free entities into
+the current run. It never takes a lock held by another run. Text output contains
+escaped `<untrusted_event_data>` blocks or `NO_EVENTS`; every absorbed event
+carries `claimed_by_run` and closes atomically with `kairo run finish`. With
+`steer_enabled = false`, the event stays queued for the next claim.
 
 ### Watchers
 
@@ -235,7 +277,8 @@ prefilter_cmd + optional [llm] model + circuit breakers
    `- escalate     -> triaged=1, ready
    |
    |- pull -> kairo next/wait -> live session -> run finish
-   `- wake -> wake driver / wake_cmd -> live session -> kairo next -> run finish
+   |- wake -> wake driver / wake_cmd -> live session -> kairo next -> run finish
+   `- steer -> wake driver / wake_cmd -> kairo inbox -> run finish
    |
    v
 completion hooks
@@ -252,11 +295,11 @@ The database is opened with `journal_mode=WAL`, `synchronous=NORMAL`,
 dedicated thread owns the write connection and receives commands over a bounded
 `mpsc` channel. Every mutation is serialized through that actor.
 
-Schema v4 has ten regular tables plus one FTS5 index:
+Schema v5 has ten regular tables plus one FTS5 index:
 
 | Table | Purpose |
 | --- | --- |
-| `events` | Durable queue: agent, type, entity, dedup key, payload, priority, status, triage flag, wakeup depth, availability |
+| `events` | Durable queue: agent, type, entity, dedup key, payload, priority, status, triage flag, wakeup depth, availability, claim owner, steer timestamp |
 | `entity_locks` | One lease per lock key: holder run and `leased_until` |
 | `runs` | Executions for triage, execute, and hygiene: status, stage, tokens, cost, summary, error, timestamps |
 | `memories` | Durable memories: agent/entity scope, kind, confidence, TTL, archive flag |
@@ -270,6 +313,9 @@ Schema v4 has ten regular tables plus one FTS5 index:
 
 `sources` has `idx_sources_due` for due checks. Sources are global rows keyed by
 their own ID; `cfg:<id>` is used for declarative entries from `config.toml`.
+`events` stores `claimed_by_run` for every event claimed by a run and
+`steered_at` for mid-run steering; `idx_events_claimed_run` supports run-scoped
+completion and recovery.
 
 `memories_fts` is an external-content FTS5 table; insert, update, and delete
 triggers keep it aligned with `memories`. The schema includes
@@ -286,14 +332,18 @@ priority DESC)`, so claims select ready events without scanning the queue.
   `10..=86400`).
 - A heartbeat task renews the daemon's leases every `daemon.heartbeat_secs`.
   Validation requires `heartbeat_secs * 2 <= daemon.lease_secs`.
-- Session leases are renewed by any session IPC (`mem`, `schedule`, `thread`,
-  `run heartbeat`, `run finish`) and automatically while the attached PID lives.
-  A failed renewal revokes the token and the daemon returns `lease_expired`.
+- Session leases are renewed by any session IPC (`inbox`, `mem`, `schedule`,
+  `thread`, `run heartbeat`, `run finish`) and automatically while the attached
+  PID lives. A failed renewal revokes the token and the daemon returns
+  `lease_expired`.
 - `complete_run` and `defer_event` delete the lock only when `holder_run_id`
   matches. Otherwise they return `LeaseLost` and do not touch the run or event.
+- `claimed_by_run` ties every event in a coalesced or inbox group to its run.
+  `complete_run` closes all of them atomically; crash recovery returns all of
+  them to `pending`.
 - On the next claim, expired locks are recovered: the old `running` run becomes
-  `failed` with `lease expired (crash recovery)`, its event returns to
-  `pending`, and the lock is deleted.
+  `failed` with `lease expired (crash recovery)`, every event claimed by the run
+  returns to `pending`, and the lock is deleted.
 - Deferred runs are stored with `stage=triage` so they do not count toward the
   entity cooldown or the execute retry limit.
 
@@ -316,16 +366,18 @@ priority DESC)`, so claims select ready events without scanning the queue.
 - Read/write timeout per connection: 30 s.
 - Hook timeout: 15 s.
 
-Requests: `Ping`, `ClaimWork`, `RunHeartbeat`, `RunFinish`, `MemQuery`,
-`MemPut`, `ScheduleAdd`, `ScheduleCancel`, `ScheduleList`, `ThreadAdd`,
-`ThreadUpdate`, `ThreadClose`, `ThreadList`, `WatchList`, `SourceList`,
-`AttachSession`, `DetachSession`, `ReloadAgents`, and `Shutdown`. Responses are
-tagged by `status` (`ok` or `err`).
+Requests: `Ping`, `ClaimWork`, `RunHeartbeat`, `RunFinish`, `DrainInbox`,
+`MemQuery`, `MemPut`, `ScheduleAdd`, `ScheduleCancel`, `ScheduleList`,
+`ThreadAdd`, `ThreadUpdate`, `ThreadClose`, `ThreadList`, `WatchList`,
+`SourceList`, `AttachSession`, `DetachSession`, `ReloadAgents`, and `Shutdown`.
+Responses are tagged by `status` (`ok` or `err`).
 
 Agent requests carry a run token: the session token from
 `<home>/sessions/<agent_id>.token`, or an explicit `KAIRO_RUN_TOKEN`. The daemon
 authorizes the token against the active run and revokes it when the run ends;
-`kairo run finish` also removes the session file.
+`kairo run finish` also removes the session file. `DrainInbox` is authorized
+against the active run: it can absorb only same-entity or free-entity events and
+never an event locked or claimed by another run.
 
 The socket rejects a second live daemon on the same path; a stale socket is
 removed only when connecting reports a refused connection or the file

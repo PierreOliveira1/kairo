@@ -3,8 +3,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use kairo_core::{
-    next_cron_epoch_ms, next_spec_epoch_ms, now_epoch_ms, utc_start_of_day_ms, AgentConfig,
-    AgentMode, EventStatus, KairoPaths, RunCompletion, RunStatus, ScheduleSpec, ThreadStatus,
+    load_global_config, next_cron_epoch_ms, next_spec_epoch_ms, now_epoch_ms, utc_start_of_day_ms,
+    AgentConfig, AgentMode, EventStatus, KairoPaths, RunCompletion, RunStatus, ScheduleSpec,
+    ThreadStatus,
 };
 use kairo_db::{
     ClaimedEvent, DbError, DbHandle, NewMemory, NewSchedule, NewThread, SessionAttachment,
@@ -14,7 +15,7 @@ use kairo_ipc::{IpcFuture, IpcHandler, IpcRequest, IpcResponse, MAX_WAIT_SECS};
 use serde_json::json;
 use tokio::sync::{watch, Notify};
 
-use crate::daemon::{reload_agents_into, SharedAgents};
+use crate::daemon::{reload_agents_into, sync_all_config_sources, SharedAgents};
 use crate::hooks::{dispatch_hook_best_effort, HookEvent};
 use crate::prompt;
 
@@ -215,8 +216,18 @@ impl HandlerContext {
         match req {
             IpcRequest::Ping => IpcResponse::ok(json!({"pong": true})),
             IpcRequest::ReloadAgents => {
+                let global = match load_global_config(&self.paths.config_file()) {
+                    Ok(global) => global,
+                    Err(error) => {
+                        tracing::warn!(%error, "config.toml reload failed");
+                        return IpcResponse::err("reload_failed", error.to_string());
+                    }
+                };
                 match reload_agents_into(&self.paths, &self.db, &self.agents).await {
-                    Ok(count) => IpcResponse::ok(json!({"reloaded": count})),
+                    Ok(count) => match sync_all_config_sources(&self.db, &global.sources).await {
+                        Ok(()) => IpcResponse::ok(json!({"reloaded": count})),
+                        Err(error) => IpcResponse::err("reload_failed", error.to_string()),
+                    },
                     Err(error) => IpcResponse::err("reload_failed", error.to_string()),
                 }
             }
@@ -584,6 +595,20 @@ impl HandlerContext {
                     .await
                 {
                     Ok(watchers) => IpcResponse::ok(json!({"watchers": watchers})),
+                    Err(error) => db_error(error),
+                }
+            }
+            IpcRequest::SourceList {
+                run_token,
+                only_enabled,
+            } => {
+                let _state = match authorize_run(self, &run_token).await {
+                    Ok(state) => state,
+                    Err(response) => return response,
+                };
+
+                match self.db.list_sources(only_enabled).await {
+                    Ok(sources) => IpcResponse::ok(json!({"sources": sources})),
                     Err(error) => db_error(error),
                 }
             }

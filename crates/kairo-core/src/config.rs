@@ -97,6 +97,8 @@ impl KairoPaths {
 pub struct GlobalConfig {
     pub daemon: DaemonConfig,
     pub llm: Option<LlmConfig>,
+    #[serde(default)]
+    pub sources: Vec<SourceConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -385,6 +387,30 @@ fn default_watcher_event_type() -> String {
     "watcher_triggered".to_string()
 }
 
+pub const MIN_SOURCE_INTERVAL_SECS: u64 = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceConfig {
+    pub id: String,
+    pub cmd: String,
+    pub every: String,
+    #[serde(default = "default_schedule_enabled")]
+    pub enabled: bool,
+}
+
+impl SourceConfig {
+    pub fn interval_secs(&self) -> Result<u64, CoreError> {
+        let interval = parse_duration_secs(&self.every)?;
+        if interval < MIN_SOURCE_INTERVAL_SECS {
+            return Err(CoreError::InvalidConfig(format!(
+                "source '{}' every '{}' must be at least {MIN_SOURCE_INTERVAL_SECS}s",
+                self.id, self.every
+            )));
+        }
+        Ok(interval)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HooksConfig {
@@ -437,6 +463,36 @@ fn validate_global_config(config: &GlobalConfig) -> Result<(), CoreError> {
     }
     if let Some(llm) = &config.llm {
         validate_llm_config(llm)?;
+    }
+    validate_global_sources(&config.sources)?;
+
+    Ok(())
+}
+
+fn validate_global_sources(sources: &[SourceConfig]) -> Result<(), CoreError> {
+    let mut seen = HashSet::new();
+
+    for (index, source) in sources.iter().enumerate() {
+        if !is_valid_schedule_id(&source.id) {
+            return Err(CoreError::InvalidConfig(format!(
+                "invalid sources[{index}].id '{}' (use 1..=64 characters A-Za-z0-9_-)",
+                source.id
+            )));
+        }
+        if !seen.insert(source.id.to_ascii_lowercase()) {
+            return Err(CoreError::InvalidConfig(format!(
+                "duplicate source id (case-insensitive) '{}'",
+                source.id
+            )));
+        }
+        if source.cmd.trim().is_empty() {
+            return Err(CoreError::InvalidConfig(format!(
+                "sources[{index}].cmd must not be empty"
+            )));
+        }
+        source.interval_secs().map_err(|error| {
+            CoreError::InvalidConfig(format!("invalid sources[{index}].every: {error}"))
+        })?;
     }
 
     Ok(())
@@ -866,6 +922,66 @@ price_out_per_mtok = 1.6
         assert_eq!(llm.model, "gpt-4.1-mini");
         assert_eq!(llm.price_in_per_mtok, 0.4);
         assert_eq!(llm.price_out_per_mtok, 1.6);
+    }
+
+    #[test]
+    fn global_config_parses_sources() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        write(
+            &path,
+            r#"
+[[sources]]
+id = "inbox"
+cmd = "check-inbox"
+every = "30s"
+
+[[sources]]
+id = "git"
+cmd = "git-watch"
+every = "5s"
+enabled = false
+"#,
+        );
+
+        let config = load_global_config(&path).expect("valid sources");
+        assert_eq!(config.sources.len(), 2);
+        assert_eq!(config.sources[0].id, "inbox");
+        assert_eq!(config.sources[0].interval_secs().expect("interval"), 30);
+        assert!(config.sources[0].enabled);
+        assert_eq!(config.sources[1].id, "git");
+        assert_eq!(config.sources[1].interval_secs().expect("interval"), 5);
+        assert!(!config.sources[1].enabled);
+    }
+
+    #[test]
+    fn global_config_rejects_invalid_sources() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+
+        for source in [
+            "id = \"\"\ncmd = \"check\"\nevery = \"10s\"",
+            "id = \"bad id\"\ncmd = \"check\"\nevery = \"10s\"",
+            "id = \"a/b\"\ncmd = \"check\"\nevery = \"10s\"",
+            "id = \"inbox\"\ncmd = \"   \"\nevery = \"10s\"",
+            "id = \"inbox\"\ncmd = \"check\"\nevery = \"2s\"",
+            "id = \"inbox\"\ncmd = \"check\"\nevery = \"bad\"",
+        ] {
+            write(&path, format!("[[sources]]\n{source}\n"));
+            assert!(
+                matches!(load_global_config(&path), Err(CoreError::InvalidConfig(_))),
+                "source '{source}' should be rejected"
+            );
+        }
+
+        write(
+            &path,
+            "[[sources]]\nid = \"Inbox\"\ncmd = \"check\"\nevery = \"10s\"\n\n[[sources]]\nid = \"inbox\"\ncmd = \"check\"\nevery = \"10s\"\n",
+        );
+        assert!(matches!(
+            load_global_config(&path),
+            Err(CoreError::InvalidConfig(_))
+        ));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ pub struct ChildProcessOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub timed_out: bool,
+    pub stdout_truncated: bool,
 }
 
 pub fn configure_process_group(cmd: &mut Command) {
@@ -98,13 +100,14 @@ pub async fn wait_child_killing_group_bounded(
             let status = status?;
 
             drop(guard);
-            let stdout = collect_reader(stdout_task).await;
-            let stderr = collect_reader(stderr_task).await;
+            let (stdout, stdout_truncated) = collect_reader(stdout_task).await;
+            let (stderr, _) = collect_reader(stderr_task).await;
             Ok(ChildProcessOutput {
                 exit_code: status.code(),
                 stdout,
                 stderr,
                 timed_out: false,
+                stdout_truncated,
             })
         }
         Err(_) => {
@@ -117,6 +120,7 @@ pub async fn wait_child_killing_group_bounded(
                 stdout: Vec::new(),
                 stderr: Vec::new(),
                 timed_out: true,
+                stdout_truncated: false,
             })
         }
     }
@@ -125,6 +129,7 @@ pub async fn wait_child_killing_group_bounded(
 struct PipeReader {
     task: JoinHandle<std::io::Result<()>>,
     buffer: Arc<Mutex<Vec<u8>>>,
+    truncated: Arc<AtomicBool>,
 }
 
 fn spawn_reader<R>(pipe: Option<R>, max_bytes: Option<usize>) -> Option<PipeReader>
@@ -134,6 +139,8 @@ where
     pipe.map(|mut pipe| {
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let shared = Arc::clone(&buffer);
+        let truncated = Arc::new(AtomicBool::new(false));
+        let shared_truncated = Arc::clone(&truncated);
         let task = tokio::spawn(async move {
             let mut chunk = [0u8; 8192];
             loop {
@@ -150,29 +157,37 @@ where
                         if remaining > 0 {
                             guard.extend_from_slice(&chunk[..read.min(remaining)]);
                         }
+                        if read > remaining {
+                            shared_truncated.store(true, Ordering::Relaxed);
+                        }
                     }
                     None => guard.extend_from_slice(&chunk[..read]),
                 }
             }
             Ok(())
         });
-        PipeReader { task, buffer }
+        PipeReader {
+            task,
+            buffer,
+            truncated,
+        }
     })
 }
 
-async fn collect_reader(reader: Option<PipeReader>) -> Vec<u8> {
+async fn collect_reader(reader: Option<PipeReader>) -> (Vec<u8>, bool) {
     let Some(mut reader) = reader else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let finished = tokio::time::timeout(Duration::from_secs(2), &mut reader.task).await;
     if finished.is_err() {
         reader.task.abort();
     }
+    let truncated = reader.truncated.load(Ordering::Relaxed);
     let mut guard = reader
         .buffer
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    std::mem::take(&mut *guard)
+    (std::mem::take(&mut *guard), truncated)
 }
 
 fn abort_reader(reader: Option<PipeReader>) {
@@ -382,6 +397,7 @@ mod tests {
 
         assert_eq!(output.exit_code, Some(0));
         assert_eq!(output.stdout.len(), 16 * 1024);
+        assert!(output.stdout_truncated);
     }
 
     #[tokio::test]
@@ -396,9 +412,10 @@ mod tests {
             .expect("write partial line");
         writer.flush().await.expect("flush");
 
-        let bytes = collect_reader(task).await;
+        let (bytes, truncated) = collect_reader(task).await;
         drop(writer);
 
         assert_eq!(bytes, b"usage-line\n");
+        assert!(!truncated);
     }
 }

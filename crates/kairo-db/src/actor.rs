@@ -5,10 +5,11 @@ use std::str::FromStr;
 use std::thread;
 
 use kairo_core::{
-    new_event_id, new_memory_id, new_run_id, new_schedule_id, new_thread_id, new_watcher_id,
-    next_schedule_epoch_ms_after_occurrence, now_epoch_ms, AgentMode, EventRecord, EventStatus,
-    MemoryKind, MemoryRecord, NewEvent, RunCompletion, RunRecord, RunStage, RunStatus,
-    ScheduleRecord, ThreadPriority, ThreadRecord, ThreadStatus, WatcherMode, WatcherRecord,
+    new_event_id, new_memory_id, new_run_id, new_schedule_id, new_source_id, new_thread_id,
+    new_watcher_id, next_schedule_epoch_ms_after_occurrence, now_epoch_ms, AgentMode, EventRecord,
+    EventStatus, MemoryKind, MemoryRecord, NewEvent, RunCompletion, RunRecord, RunStage, RunStatus,
+    ScheduleRecord, SourceRecord, ThreadPriority, ThreadRecord, ThreadStatus, WatcherMode,
+    WatcherRecord,
 };
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, Value as SqlValue, ValueRef};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
@@ -46,6 +47,9 @@ const THREAD_COLUMNS: &str = "id, agent_id, title, status, priority, entity_id, 
 const WATCHER_COLUMNS: &str = "id, agent_id, cmd, interval_secs, mode, event_type, entity_id, \
                                reason, active_hours, emit_initial, last_hash, last_excerpt, \
                                last_checked_at, next_check_at, enabled";
+
+const SOURCE_COLUMNS: &str = "id, cmd, interval_secs, cursor, last_checked_at, next_check_at, \
+                              enabled";
 
 const UNLOCKED_EVENT_FILTER: &str = "NOT EXISTS (
     SELECT 1 FROM entity_locks
@@ -165,6 +169,31 @@ pub struct WatcherCheck {
     pub next_check_at: i64,
     pub last_hash: Option<String>,
     pub last_excerpt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSource {
+    pub id: Option<String>,
+    pub cmd: String,
+    pub interval_secs: u64,
+    pub next_check_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigSourceSync {
+    pub id: String,
+    pub cmd: String,
+    pub interval_secs: u64,
+    pub next_check_at: i64,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceCheck {
+    pub id: String,
+    pub checked_at: i64,
+    pub next_check_at: i64,
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -830,6 +859,47 @@ impl DbHandle {
         .await
     }
 
+    pub async fn add_source(&self, source: NewSource) -> Result<String, DbError> {
+        self.request(|reply| DbCommand::AddSource { source, reply })
+            .await
+    }
+
+    pub async fn remove_source(&self, id: String) -> Result<bool, DbError> {
+        self.request(|reply| DbCommand::RemoveSource { id, reply })
+            .await
+    }
+
+    pub async fn list_sources(&self, only_enabled: bool) -> Result<Vec<SourceRecord>, DbError> {
+        self.request(|reply| DbCommand::ListSources {
+            only_enabled,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn sync_config_sources(&self, sources: Vec<ConfigSourceSync>) -> Result<(), DbError> {
+        self.request(|reply| DbCommand::SyncConfigSources { sources, reply })
+            .await
+    }
+
+    pub async fn claim_due_sources(&self, now_ms: i64) -> Result<Vec<SourceRecord>, DbError> {
+        self.request(|reply| DbCommand::ClaimDueSources { now_ms, reply })
+            .await
+    }
+
+    pub async fn record_source_check(
+        &self,
+        check: SourceCheck,
+        events: Vec<NewEvent>,
+    ) -> Result<usize, DbError> {
+        self.request(|reply| DbCommand::RecordSourceCheck {
+            check,
+            events,
+            reply,
+        })
+        .await
+    }
+
     pub async fn get_run(&self, id: String) -> Result<Option<RunRecord>, DbError> {
         self.request(|reply| DbCommand::GetRun { id, reply }).await
     }
@@ -1103,6 +1173,31 @@ enum DbCommand {
     },
     DisableOrphanConfigWatchers {
         active_agents: HashSet<String>,
+        reply: oneshot::Sender<Result<usize, DbError>>,
+    },
+    AddSource {
+        source: NewSource,
+        reply: oneshot::Sender<Result<String, DbError>>,
+    },
+    RemoveSource {
+        id: String,
+        reply: oneshot::Sender<Result<bool, DbError>>,
+    },
+    ListSources {
+        only_enabled: bool,
+        reply: oneshot::Sender<Result<Vec<SourceRecord>, DbError>>,
+    },
+    SyncConfigSources {
+        sources: Vec<ConfigSourceSync>,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    ClaimDueSources {
+        now_ms: i64,
+        reply: oneshot::Sender<Result<Vec<SourceRecord>, DbError>>,
+    },
+    RecordSourceCheck {
+        check: SourceCheck,
+        events: Vec<NewEvent>,
         reply: oneshot::Sender<Result<usize, DbError>>,
     },
     GetRun {
@@ -1519,6 +1614,31 @@ fn writer_loop(mut connection: Connection, mut rx: mpsc::Receiver<DbCommand>) {
             } => {
                 let result = disable_orphan_config_watchers_sync(&mut connection, &active_agents);
                 let _ = reply.send(result);
+            }
+            DbCommand::AddSource { source, reply } => {
+                let _ = reply.send(add_source_sync(&connection, &source));
+            }
+            DbCommand::RemoveSource { id, reply } => {
+                let _ = reply.send(remove_source_sync(&connection, &id));
+            }
+            DbCommand::ListSources {
+                only_enabled,
+                reply,
+            } => {
+                let _ = reply.send(list_sources_sync(&connection, only_enabled));
+            }
+            DbCommand::SyncConfigSources { sources, reply } => {
+                let _ = reply.send(sync_config_sources_sync(&mut connection, &sources));
+            }
+            DbCommand::ClaimDueSources { now_ms, reply } => {
+                let _ = reply.send(claim_due_sources_sync(&mut connection, now_ms));
+            }
+            DbCommand::RecordSourceCheck {
+                check,
+                events,
+                reply,
+            } => {
+                let _ = reply.send(record_source_check_sync(&mut connection, &check, &events));
             }
             DbCommand::GetRun { id, reply } => {
                 let result = get_run_sync(&connection, &id);
@@ -3364,6 +3484,235 @@ fn event_from_row(row: &Row<'_>) -> rusqlite::Result<EventRecord> {
     })
 }
 
+fn add_source_sync(connection: &Connection, source: &NewSource) -> Result<String, DbError> {
+    let cmd = source.cmd.trim();
+    if cmd.is_empty() {
+        return Err(DbError::InvalidData(
+            "source cmd must not be empty".to_string(),
+        ));
+    }
+    if source.interval_secs < 5 {
+        return Err(DbError::InvalidData(
+            "source interval must be at least 5s".to_string(),
+        ));
+    }
+    let interval_secs = i64::try_from(source.interval_secs)
+        .map_err(|_| DbError::InvalidData("source interval exceeds i64::MAX".to_string()))?;
+
+    let id = match source.id.as_deref() {
+        Some(raw) => {
+            let id = raw.trim();
+            let valid = (1..=64).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+            if !valid || id.starts_with("cfg:") {
+                return Err(DbError::InvalidData(format!("invalid source id '{raw}'")));
+            }
+            id.to_string()
+        }
+        None => new_source_id(),
+    };
+
+    connection.execute(
+        "INSERT INTO sources (
+            id, cmd, interval_secs, next_check_at, enabled
+         ) VALUES (?1, ?2, ?3, ?4, 1)",
+        params![id, cmd, interval_secs, source.next_check_at],
+    )?;
+    Ok(id)
+}
+
+fn remove_source_sync(connection: &Connection, id: &str) -> Result<bool, DbError> {
+    if id.starts_with("cfg:") {
+        return Err(DbError::InvalidData(
+            "operator-configured sources cannot be removed".to_string(),
+        ));
+    }
+    let removed = connection.execute("DELETE FROM sources WHERE id = ?1", params![id])?;
+    Ok(removed > 0)
+}
+
+fn list_sources_sync(
+    connection: &Connection,
+    only_enabled: bool,
+) -> Result<Vec<SourceRecord>, DbError> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {SOURCE_COLUMNS}
+         FROM sources
+         WHERE (?1 = 0 OR enabled = 1)
+         ORDER BY id ASC"
+    ))?;
+    let rows = statement.query_map(params![only_enabled], source_from_row)?;
+
+    let mut sources = Vec::new();
+    for row in rows {
+        sources.push(row?);
+    }
+    Ok(sources)
+}
+
+fn sync_config_sources_sync(
+    connection: &mut Connection,
+    sources: &[ConfigSourceSync],
+) -> Result<(), DbError> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut current_ids = Vec::with_capacity(sources.len());
+
+    for source in sources {
+        let id = format!("cfg:{}", source.id);
+        current_ids.push(id.clone());
+        let interval_secs = i64::try_from(source.interval_secs)
+            .map_err(|_| DbError::InvalidData("source interval exceeds i64::MAX".to_string()))?;
+
+        let existing: Option<(String, i64, bool, i64)> = tx
+            .query_row(
+                "SELECT cmd, interval_secs, enabled, next_check_at
+                 FROM sources WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+
+        let signature_same = existing
+            .as_ref()
+            .is_some_and(|(cmd, interval, _, _)| cmd == &source.cmd && *interval == interval_secs);
+        let next_check_at = match &existing {
+            Some((_, _, existing_enabled, existing_next_check_at))
+                if signature_same && *existing_enabled && source.enabled =>
+            {
+                *existing_next_check_at
+            }
+            _ => source.next_check_at,
+        };
+
+        if existing.is_some() {
+            tx.execute(
+                "UPDATE sources
+                 SET cmd = ?2, interval_secs = ?3, next_check_at = ?4, enabled = ?5
+                 WHERE id = ?1",
+                params![id, source.cmd, interval_secs, next_check_at, source.enabled],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO sources (
+                    id, cmd, interval_secs, next_check_at, enabled
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, source.cmd, interval_secs, next_check_at, source.enabled],
+            )?;
+        }
+    }
+
+    let mut sql = String::from("UPDATE sources SET enabled = 0 WHERE id LIKE 'cfg:%'");
+    if !current_ids.is_empty() {
+        let placeholders = (0..current_ids.len())
+            .map(|index| format!("?{}", index + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        sql.push_str(&format!(" AND id NOT IN ({placeholders})"));
+    }
+
+    let values = current_ids
+        .iter()
+        .map(|id| SqlValue::Text(id.clone()))
+        .collect::<Vec<_>>();
+    tx.execute(&sql, rusqlite::params_from_iter(values))?;
+
+    tx.commit()?;
+    Ok(())
+}
+
+fn claim_due_sources_sync(
+    connection: &mut Connection,
+    now_ms: i64,
+) -> Result<Vec<SourceRecord>, DbError> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let due = {
+        let mut statement = tx.prepare(&format!(
+            "SELECT {SOURCE_COLUMNS}
+             FROM sources
+             WHERE enabled = 1 AND next_check_at <= ?1
+             ORDER BY next_check_at ASC, id ASC"
+        ))?;
+        let rows = statement.query_map(params![now_ms], source_from_row)?;
+
+        let mut due = Vec::new();
+        for row in rows {
+            due.push(row?);
+        }
+        due
+    };
+
+    let mut due = due;
+    for source in &mut due {
+        let interval_secs = i64::try_from(source.interval_secs).unwrap_or(i64::MAX);
+        let interval_ms = interval_secs.max(1).saturating_mul(1_000);
+        let next_check_at = now_ms.saturating_add(interval_ms);
+        tx.execute(
+            "UPDATE sources SET next_check_at = ?2 WHERE id = ?1",
+            params![source.id, next_check_at],
+        )?;
+        source.next_check_at = next_check_at;
+    }
+
+    tx.commit()?;
+    Ok(due)
+}
+
+fn record_source_check_sync(
+    connection: &mut Connection,
+    check: &SourceCheck,
+    events: &[NewEvent],
+) -> Result<usize, DbError> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sources WHERE id = ?1)",
+        params![check.id],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(DbError::InvalidData(format!(
+            "source '{}' not found",
+            check.id
+        )));
+    }
+
+    let mut inserted = 0usize;
+    for event in events {
+        if let EmitResult::Inserted { .. } = emit_event_sync(&tx, event)? {
+            inserted += 1;
+        }
+    }
+
+    tx.execute(
+        "UPDATE sources
+         SET cursor = COALESCE(?1, cursor), last_checked_at = ?2, next_check_at = ?3
+         WHERE id = ?4",
+        params![
+            check.cursor,
+            check.checked_at,
+            check.next_check_at,
+            check.id
+        ],
+    )?;
+
+    tx.commit()?;
+    Ok(inserted)
+}
+
+fn source_from_row(row: &Row<'_>) -> rusqlite::Result<SourceRecord> {
+    let interval_secs: i64 = row.get("interval_secs")?;
+    Ok(SourceRecord {
+        id: row.get("id")?,
+        cmd: row.get("cmd")?,
+        interval_secs: u64::try_from(interval_secs).unwrap_or(0),
+        cursor: row.get("cursor")?,
+        last_checked_at: row.get("last_checked_at")?,
+        next_check_at: row.get("next_check_at")?,
+        enabled: row.get("enabled")?,
+    })
+}
+
 fn run_from_row(row: &Row<'_>) -> rusqlite::Result<RunRecord> {
     Ok(RunRecord {
         id: row.get("id")?,
@@ -3544,7 +3893,7 @@ mod tests {
                 row.get(0)
             })
             .expect("recorded migrations");
-        assert_eq!(migrations, 3);
+        assert_eq!(migrations, 4);
 
         let triaged_column: i64 = connection
             .query_row(
@@ -3590,13 +3939,13 @@ mod tests {
                  WHERE type = 'table' AND name IN (
                     'events', 'entity_locks', 'runs', 'memories', 'memories_fts',
                     'schedules', 'agent_overrides', 'session_attachments', 'threads',
-                    'watchers', 'schema_migrations'
+                    'watchers', 'sources', 'schema_migrations'
                  )",
                 [],
                 |row| row.get(0),
             )
             .expect("created tables");
-        assert_eq!(tables, 11);
+        assert_eq!(tables, 12);
 
         let removed_tables: i64 = connection
             .query_row(
@@ -4883,6 +5232,265 @@ mod tests {
             source_run_id: None,
             expires_at: None,
         }
+    }
+
+    fn new_source(
+        id: Option<&str>,
+        cmd: &str,
+        interval_secs: u64,
+        next_check_at: i64,
+    ) -> NewSource {
+        NewSource {
+            id: id.map(ToString::to_string),
+            cmd: cmd.to_string(),
+            interval_secs,
+            next_check_at,
+        }
+    }
+
+    fn config_source(
+        id: &str,
+        cmd: &str,
+        interval_secs: u64,
+        next_check_at: i64,
+        enabled: bool,
+    ) -> ConfigSourceSync {
+        ConfigSourceSync {
+            id: id.to_string(),
+            cmd: cmd.to_string(),
+            interval_secs,
+            next_check_at,
+            enabled,
+        }
+    }
+
+    fn source_event(agent_id: &str, dedup_key: &str) -> NewEvent {
+        NewEvent {
+            agent_id: agent_id.to_string(),
+            event_type: "source_event".to_string(),
+            entity_id: None,
+            dedup_key: Some(dedup_key.to_string()),
+            payload_json: "{}".to_string(),
+            priority: 50,
+            wakeup_depth: 0,
+            available_at: 0,
+        }
+    }
+
+    fn source_by_id<'a>(sources: &'a [SourceRecord], id: &str) -> &'a SourceRecord {
+        sources
+            .iter()
+            .find(|source| source.id == id)
+            .expect("source exists")
+    }
+
+    #[tokio::test]
+    async fn sources_add_list_and_remove_protect_config_ids() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, _path) = open_db(&dir).await;
+
+        let cli_id = handle
+            .add_source(new_source(Some("cli-source"), "check-cli", 30, 1_000))
+            .await
+            .expect("explicit source id");
+        let generated = handle
+            .add_source(new_source(None, "check-generated", 5, 2_000))
+            .await
+            .expect("generated source id");
+
+        assert_eq!(cli_id, "cli-source");
+        assert!(generated.starts_with("src_"));
+
+        let sources = handle.list_sources(false).await.expect("list sources");
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].id, "cli-source");
+        assert_eq!(sources[0].interval_secs, 30);
+        assert_eq!(sources[1].id, generated);
+
+        assert!(matches!(
+            handle
+                .add_source(new_source(Some("cfg:bad"), "check", 5, 1_000))
+                .await,
+            Err(DbError::InvalidData(_))
+        ));
+        assert!(matches!(
+            handle.add_source(new_source(None, "check", 2, 1_000)).await,
+            Err(DbError::InvalidData(_))
+        ));
+        assert!(matches!(
+            handle.remove_source("cfg:inbox".to_string()).await,
+            Err(DbError::InvalidData(_))
+        ));
+        assert!(handle
+            .remove_source(cli_id.clone())
+            .await
+            .expect("remove source"));
+        assert!(!handle
+            .remove_source(cli_id)
+            .await
+            .expect("remove source again"));
+    }
+
+    #[tokio::test]
+    async fn sync_config_sources_preserves_state_and_disables_removed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, _path) = open_db(&dir).await;
+
+        let cli_id = handle
+            .add_source(new_source(Some("cli-source"), "check-cli", 30, 1_000))
+            .await
+            .expect("cli source");
+        handle
+            .sync_config_sources(vec![config_source("inbox", "check-inbox", 60, 5_000, true)])
+            .await
+            .expect("initial sync");
+
+        handle
+            .record_source_check(
+                SourceCheck {
+                    id: "cfg:inbox".to_string(),
+                    checked_at: 500,
+                    next_check_at: 5_000,
+                    cursor: Some("cursor-1".to_string()),
+                },
+                Vec::new(),
+            )
+            .await
+            .expect("record cursor");
+
+        handle
+            .sync_config_sources(vec![config_source("inbox", "check-inbox", 60, 9_000, true)])
+            .await
+            .expect("idempotent sync");
+        let sources = handle.list_sources(false).await.expect("list sources");
+        let inbox = source_by_id(&sources, "cfg:inbox");
+        assert_eq!(inbox.next_check_at, 5_000);
+        assert_eq!(inbox.cursor.as_deref(), Some("cursor-1"));
+
+        handle
+            .sync_config_sources(vec![config_source("inbox", "check-new", 60, 7_000, true)])
+            .await
+            .expect("changed command sync");
+        let sources = handle
+            .list_sources(false)
+            .await
+            .expect("list changed sources");
+        let inbox = source_by_id(&sources, "cfg:inbox");
+        assert_eq!(inbox.cmd, "check-new");
+        assert_eq!(inbox.next_check_at, 7_000);
+        assert_eq!(inbox.cursor.as_deref(), Some("cursor-1"));
+
+        handle
+            .sync_config_sources(Vec::new())
+            .await
+            .expect("remove config source");
+        let sources = handle.list_sources(false).await.expect("list all sources");
+        assert!(!source_by_id(&sources, "cfg:inbox").enabled);
+        assert!(source_by_id(&sources, &cli_id).enabled);
+    }
+
+    #[tokio::test]
+    async fn claim_due_sources_advances_next_check_once_per_tick() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, _path) = open_db(&dir).await;
+
+        let due = handle
+            .add_source(new_source(Some("due"), "check-due", 60, 1_000))
+            .await
+            .expect("due source");
+        let future = handle
+            .add_source(new_source(Some("future"), "check-future", 60, 5_000))
+            .await
+            .expect("future source");
+
+        let claimed = handle.claim_due_sources(1_000).await.expect("claim due");
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, due);
+        assert_eq!(claimed[0].next_check_at, 61_000);
+
+        assert!(handle
+            .claim_due_sources(1_000)
+            .await
+            .expect("claim again")
+            .is_empty());
+
+        let sources = handle.list_sources(false).await.expect("list sources");
+        assert_eq!(source_by_id(&sources, &due).next_check_at, 61_000);
+        assert_eq!(source_by_id(&sources, &future).next_check_at, 5_000);
+    }
+
+    #[tokio::test]
+    async fn record_source_check_inserts_deduped_events_and_preserves_cursor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, _path) = open_db(&dir).await;
+        let id = handle
+            .add_source(new_source(Some("inbox"), "check-inbox", 30, 1_000))
+            .await
+            .expect("source");
+
+        let inserted = handle
+            .record_source_check(
+                SourceCheck {
+                    id: id.clone(),
+                    checked_at: 1_000,
+                    next_check_at: 31_000,
+                    cursor: Some("cursor-1".to_string()),
+                },
+                vec![
+                    source_event("agent-a", "same"),
+                    source_event("agent-a", "same"),
+                    source_event("agent-a", "other"),
+                ],
+            )
+            .await
+            .expect("record check");
+        assert_eq!(inserted, 2);
+        assert_eq!(
+            handle
+                .count_pending_events(Some("agent-a".to_string()))
+                .await
+                .expect("pending events"),
+            2
+        );
+
+        let sources = handle.list_sources(false).await.expect("list sources");
+        let source = source_by_id(&sources, &id);
+        assert_eq!(source.cursor.as_deref(), Some("cursor-1"));
+        assert_eq!(source.last_checked_at, Some(1_000));
+        assert_eq!(source.next_check_at, 31_000);
+
+        handle
+            .record_source_check(
+                SourceCheck {
+                    id: id.clone(),
+                    checked_at: 2_000,
+                    next_check_at: 32_000,
+                    cursor: None,
+                },
+                Vec::new(),
+            )
+            .await
+            .expect("record without cursor");
+        let sources = handle.list_sources(false).await.expect("list after second");
+        let source = source_by_id(&sources, &id);
+        assert_eq!(source.cursor.as_deref(), Some("cursor-1"));
+        assert_eq!(source.last_checked_at, Some(2_000));
+        assert_eq!(source.next_check_at, 32_000);
+
+        assert!(matches!(
+            handle
+                .record_source_check(
+                    SourceCheck {
+                        id: "missing".to_string(),
+                        checked_at: 3_000,
+                        next_check_at: 4_000,
+                        cursor: None,
+                    },
+                    vec![source_event("agent-b", "missing")],
+                )
+                .await,
+            Err(DbError::InvalidData(_))
+        ));
     }
 
     fn new_schedule(agent_id: &str, cron_expr: Option<&str>, next_run_at: i64) -> NewSchedule {

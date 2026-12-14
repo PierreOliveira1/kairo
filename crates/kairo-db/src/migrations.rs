@@ -128,6 +128,19 @@ CREATE TABLE IF NOT EXISTS session_attachments (
     attached_at   INTEGER NOT NULL,
     last_seen_at  INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS sources (
+    id              TEXT PRIMARY KEY,
+    cmd             TEXT NOT NULL,
+    interval_secs   INTEGER NOT NULL,
+    cursor          TEXT,
+    last_checked_at INTEGER,
+    next_check_at   INTEGER NOT NULL,
+    enabled         INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS idx_sources_due
+    ON sources (enabled, next_check_at);
 "#;
 
 const MIGRATION_VERSION_V2: i64 = 2;
@@ -185,6 +198,23 @@ CREATE INDEX IF NOT EXISTS idx_watchers_due
     ON watchers (enabled, next_check_at);
 "#;
 
+const MIGRATION_VERSION_V4: i64 = 4;
+
+const SCHEMA_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS sources (
+    id              TEXT PRIMARY KEY,
+    cmd             TEXT NOT NULL,
+    interval_secs   INTEGER NOT NULL,
+    cursor          TEXT,
+    last_checked_at INTEGER,
+    next_check_at   INTEGER NOT NULL,
+    enabled         INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS idx_sources_due
+    ON sources (enabled, next_check_at);
+"#;
+
 pub fn configure_pragmas(conn: &Connection) -> Result<(), DbError> {
     conn.busy_timeout(Duration::from_millis(5000))?;
 
@@ -240,6 +270,8 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
     apply_migration(&tx, MIGRATION_VERSION_V2, SCHEMA_V2)?;
 
     apply_migration(&tx, MIGRATION_VERSION_V3, SCHEMA_V3)?;
+
+    apply_migration(&tx, MIGRATION_VERSION_V4, SCHEMA_V4)?;
 
     tx.commit()?;
     Ok(())
@@ -308,11 +340,82 @@ mod tests {
 
         assert!(table_exists(&conn, "threads"));
         assert!(table_exists(&conn, "watchers"));
+        assert!(table_exists(&conn, "sources"));
         let version: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .expect("latest migration");
-        assert_eq!(version, MIGRATION_VERSION_V3);
+        assert_eq!(version, MIGRATION_VERSION_V4);
+    }
+
+    #[test]
+    fn v4_preserves_v3_data_and_adds_sources() {
+        let conn = Connection::open_in_memory().expect("memory database");
+        conn.execute_batch(SCHEMA_V1).expect("v1 schema");
+        conn.execute_batch(SCHEMA_V2).expect("v2 schema");
+        conn.execute_batch(SCHEMA_V3).expect("v3 schema");
+        conn.execute_batch(
+            "DROP TABLE sources;
+             CREATE TABLE schema_migrations (
+                 version     INTEGER PRIMARY KEY,
+                 applied_at  INTEGER NOT NULL
+             );
+             INSERT INTO schema_migrations (version, applied_at)
+             VALUES (1, 1), (2, 2), (3, 3);",
+        )
+        .expect("legacy migrations");
+        conn.execute(
+            "INSERT INTO schedules (
+                id, agent_id, entity_id, cron_expr, spec_json, next_run_at, event_type,
+                payload_json, wakeup_depth, enabled, created_by_run
+             ) VALUES (?1, ?2, NULL, ?3, NULL, ?4, ?5, ?6, 0, 1, NULL)",
+            params!["sch_old", "agent-a", "*/5 * * * *", 1_000, "timer", "{}"],
+        )
+        .expect("legacy schedule");
+        conn.execute(
+            "INSERT INTO watchers (
+                id, agent_id, cmd, interval_secs, mode, event_type, entity_id, reason,
+                active_hours, emit_initial, last_hash, last_excerpt, last_checked_at,
+                next_check_at, enabled
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, 0, NULL, NULL, NULL, ?7, 1)",
+            params![
+                "wat_old",
+                "agent-a",
+                "check",
+                60,
+                "on_change",
+                "watcher_triggered",
+                1_000
+            ],
+        )
+        .expect("legacy watcher");
+
+        run_migrations(&conn).expect("migrate legacy database");
+        run_migrations(&conn).expect("migrations are idempotent");
+
+        assert!(table_exists(&conn, "sources"));
+        let schedule: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schedules WHERE id = 'sch_old'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("schedule survives");
+        assert_eq!(schedule, 1);
+        let watcher: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM watchers WHERE id = 'wat_old'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("watcher survives");
+        assert_eq!(watcher, 1);
+        let version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .expect("latest migration");
+        assert_eq!(version, MIGRATION_VERSION_V4);
     }
 }

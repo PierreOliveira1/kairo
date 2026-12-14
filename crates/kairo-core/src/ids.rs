@@ -28,6 +28,10 @@ pub fn new_watcher_id() -> String {
     prefixed("wat_")
 }
 
+pub fn new_source_id() -> String {
+    prefixed("src_")
+}
+
 pub fn new_run_token() -> String {
     format!("rt_{}{}", Ulid::new(), Ulid::new())
 }
@@ -63,6 +67,9 @@ mod tests {
 
         let watchers: Vec<String> = (0..64).map(|_| new_watcher_id()).collect();
         assert_unique("wat_", &watchers);
+
+        let sources: Vec<String> = (0..64).map(|_| new_source_id()).collect();
+        assert_unique("src_", &sources);
     }
 
     #[test]

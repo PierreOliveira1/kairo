@@ -10,6 +10,7 @@ pub mod llm;
 pub mod process;
 pub mod prompt;
 pub mod session;
+pub mod source;
 pub mod triage;
 pub mod upgrade;
 pub mod wake;
@@ -27,10 +28,11 @@ use kairo_core::{
     next_spec_epoch_ms, now_epoch_ms, parse_at_epoch_ms, parse_between_epoch_ms,
     parse_duration_secs, parse_time_window, parse_timezone, AgentConfig, AgentMode, KairoPaths,
     MemoryRecord, NewEvent, RunRecord, ScheduleRecord, ScheduleSpec, ScheduleTimezone,
-    SessionDelivery, ThreadStatus,
+    SessionDelivery, SourceRecord, ThreadStatus, MIN_SOURCE_INTERVAL_SECS,
 };
 use kairo_db::{
-    CostReportRow, DbHandle, EmitResult, NewThread, NewWatcher, SessionAttachment, ThreadUpdate,
+    CostReportRow, DbHandle, EmitResult, NewSource, NewThread, NewWatcher, SessionAttachment,
+    ThreadUpdate,
 };
 use kairo_ipc::{IpcClient, IpcRequest, IpcResponse, MAX_WAIT_SECS};
 use serde_json::Value;
@@ -39,8 +41,8 @@ use tokio::io::AsyncReadExt;
 use crate::agent_mgmt::CreateAgentArgs;
 use crate::cli::{
     AgentCommand, Cli, Command, CostCommand, DaemonCommand, HygieneCommand, InstallClientArg,
-    MemCommand, RunCommand, RunsCommand, ScheduleCommand, ThreadCommand, WakeDriverCommand,
-    WatchCommand,
+    MemCommand, RunCommand, RunsCommand, ScheduleCommand, SourceCommand, ThreadCommand,
+    WakeDriverCommand, WatchCommand,
 };
 use crate::install::InstallClient;
 
@@ -191,6 +193,9 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Command::Watch { action } => {
             handle_watch_command(&paths, &socket_path, run_token, action).await?;
         }
+        Command::Source { action } => {
+            handle_source_command(&paths, &socket_path, run_token, action).await?;
+        }
         Command::WakeDriver { action } => {
             handle_wake_driver_command(action).await?;
         }
@@ -338,6 +343,9 @@ fn is_admin_command(command: &Command) -> bool {
             }
             | Command::Watch {
                 action: WatchCommand::Add { .. } | WatchCommand::Remove { .. }
+            }
+            | Command::Source {
+                action: SourceCommand::Add { .. } | SourceCommand::Remove { .. }
             }
             | Command::WakeDriver { .. }
     )
@@ -1069,6 +1077,106 @@ fn print_watchers(watchers: Vec<kairo_core::WatcherRecord>) {
     }
 }
 
+async fn handle_source_command(
+    paths: &KairoPaths,
+    socket_path: &std::path::Path,
+    run_token: Option<String>,
+    action: SourceCommand,
+) -> anyhow::Result<()> {
+    match action {
+        SourceCommand::Add { id, cmd, every } => {
+            if cmd.trim().is_empty() {
+                bail!("source command cannot be empty");
+            }
+            let interval_secs = parse_duration_secs(&every)
+                .with_context(|| format!("parse source interval '{every}'"))?;
+            if interval_secs < MIN_SOURCE_INTERVAL_SECS {
+                bail!("source interval must be at least {MIN_SOURCE_INTERVAL_SECS}s");
+            }
+            let interval_ms =
+                i64::try_from(interval_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+            let db = DbHandle::open(&paths.db_file())
+                .await
+                .context("open the Kairo database")?;
+            let id = db
+                .add_source(NewSource {
+                    id,
+                    cmd,
+                    interval_secs,
+                    next_check_at: now_epoch_ms().saturating_add(interval_ms),
+                })
+                .await
+                .context("add source")?;
+            agent_mgmt::reload_agents_best_effort(socket_path).await;
+            println!("id={id} status=active");
+        }
+        SourceCommand::Remove { id } => {
+            let db = DbHandle::open(&paths.db_file())
+                .await
+                .context("open the Kairo database")?;
+            let removed = db
+                .remove_source(id.clone())
+                .await
+                .context("remove source")?;
+            if !removed {
+                bail!("source {id} not found");
+            }
+            agent_mgmt::reload_agents_best_effort(socket_path).await;
+            println!("id={id} status=removed");
+        }
+        SourceCommand::List { all } => {
+            let only_enabled = !all;
+            let token = run_token.or_else(|| {
+                env::var_os("KAIRO_RUN_TOKEN").map(|value| value.to_string_lossy().into_owned())
+            });
+            let sources = if let Some(token) = token {
+                let client = IpcClient::new(socket_path.to_path_buf());
+                let data = ipc_request(
+                    &client,
+                    IpcRequest::SourceList {
+                        run_token: token,
+                        only_enabled,
+                    },
+                )
+                .await?;
+                serde_json::from_value(
+                    data.get("sources")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!([])),
+                )
+                .context("invalid source response")?
+            } else {
+                let db = DbHandle::open(&paths.db_file())
+                    .await
+                    .context("open the Kairo database")?;
+                db.list_sources(only_enabled)
+                    .await
+                    .context("list sources")?
+            };
+            print_sources(sources);
+        }
+    }
+    Ok(())
+}
+
+fn print_sources(sources: Vec<SourceRecord>) {
+    if sources.is_empty() {
+        println!("no sources");
+        return;
+    }
+    println!("ID  ENABLED  EVERY  CURSOR  CMD");
+    for source in sources {
+        println!(
+            "{}  {}  {}s  {}  {}",
+            source.id,
+            if source.enabled { "yes" } else { "no" },
+            source.interval_secs,
+            source.cursor.as_deref().unwrap_or("-"),
+            source.cmd
+        );
+    }
+}
+
 async fn handle_wake_driver_command(action: WakeDriverCommand) -> anyhow::Result<()> {
     match action {
         WakeDriverCommand::Opencode {
@@ -1653,6 +1761,8 @@ mod tests {
                 "--agent",
                 "example",
             ],
+            vec!["source", "add", "--cmd", "true", "--every", "5s"],
+            vec!["source", "remove", "src_1"],
         ] {
             assert!(
                 is_admin_command(&parse(&args).command),
@@ -1671,6 +1781,7 @@ mod tests {
         assert!(!is_admin_command(&parse(&["schedule", "list"]).command));
         assert!(!is_admin_command(&parse(&["watch", "list"]).command));
         assert!(!is_admin_command(&parse(&["thread", "list"]).command));
+        assert!(!is_admin_command(&parse(&["source", "list"]).command));
     }
 
     #[test]

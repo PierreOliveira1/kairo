@@ -193,6 +193,12 @@ pub enum Command {
         action: WatchCommand,
     },
 
+    /// Manages daemon-wide event sources.
+    Source {
+        #[command(subcommand)]
+        action: SourceCommand,
+    },
+
     /// Internal wake driver for OpenCode and tmux.
     #[command(hide = true)]
     WakeDriver {
@@ -566,6 +572,31 @@ pub enum WatchCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum SourceCommand {
+    /// Registers a periodic NDJSON source.
+    Add {
+        #[arg(long)]
+        id: Option<String>,
+
+        #[arg(long)]
+        cmd: String,
+
+        #[arg(long)]
+        every: String,
+    },
+
+    /// Removes a source.
+    Remove { id: String },
+
+    /// Lists sources.
+    List {
+        /// Includes disabled sources.
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum WakeDriverCommand {
     Opencode {
         #[arg(long)]
@@ -794,6 +825,42 @@ mod tests {
             Command::Mem { agent, .. } => assert_eq!(agent.as_deref(), Some("agent-a")),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn source_commands_parse_add_remove_and_list() {
+        let add = Cli::try_parse_from([
+            "kairo", "source", "add", "--id", "feed", "--cmd", "check", "--every", "5s",
+        ])
+        .expect("valid source add");
+        match add.command {
+            Command::Source {
+                action: SourceCommand::Add { id, cmd, every },
+            } => {
+                assert_eq!(id.as_deref(), Some("feed"));
+                assert_eq!(cmd, "check");
+                assert_eq!(every, "5s");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let remove = Cli::try_parse_from(["kairo", "source", "remove", "feed"])
+            .expect("valid source remove");
+        assert!(matches!(
+            remove.command,
+            Command::Source {
+                action: SourceCommand::Remove { id }
+            } if id == "feed"
+        ));
+
+        let list =
+            Cli::try_parse_from(["kairo", "source", "list", "--all"]).expect("valid source list");
+        assert!(matches!(
+            list.command,
+            Command::Source {
+                action: SourceCommand::List { all: true }
+            }
+        ));
     }
 
     #[test]

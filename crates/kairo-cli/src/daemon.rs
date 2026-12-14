@@ -8,10 +8,11 @@ use kairo_core::{
     load_all_agents, load_global_config, next_cron_epoch_ms, next_spec_epoch_ms, now_epoch_ms,
     parse_duration_secs, parse_timezone, utc_start_of_day_ms, AgentConfig, AgentMode,
     AgentScheduleConfig, EventStatus, GlobalConfig, KairoPaths, RunCompletion, RunStatus,
-    ScheduleTimezone,
+    ScheduleTimezone, SourceConfig,
 };
 use kairo_db::{
-    ClaimedEvent, ConfigScheduleSync, ConfigWatcherSync, DbError, DbHandle, SessionAttachment,
+    ClaimedEvent, ConfigScheduleSync, ConfigSourceSync, ConfigWatcherSync, DbError, DbHandle,
+    SessionAttachment,
 };
 use kairo_ipc::IpcServer;
 use serde_json::json;
@@ -49,6 +50,7 @@ pub struct Daemon {
     last_wake_at: Arc<Mutex<HashMap<String, i64>>>,
     in_flight_wakes: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     in_flight_watchers: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
+    in_flight_sources: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
 }
 
 impl Daemon {
@@ -83,6 +85,7 @@ impl Daemon {
             last_wake_at: Arc::new(Mutex::new(HashMap::new())),
             in_flight_wakes: Arc::new(Mutex::new(HashMap::new())),
             in_flight_watchers: Arc::new(Mutex::new(HashMap::new())),
+            in_flight_sources: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -98,6 +101,7 @@ impl Daemon {
 
     async fn run_once_with_ipc(&self) -> anyhow::Result<usize> {
         self.sync_all_config_schedules().await?;
+        self.sync_all_config_sources().await?;
         let live_attachments = self.prune_dead_attachments().await?;
         let paused_agents = self.paused_agents().await?;
         let offline_agents = self.offline_agents(&live_attachments);
@@ -106,6 +110,7 @@ impl Daemon {
 
         self.renew_live_session_leases(&live_attachments).await;
         self.dispatch_due_watchers(&skip_agents).await;
+        self.dispatch_due_sources().await;
 
         self.db
             .fire_due_schedules_with_skip(now_epoch_ms(), skip_agents)
@@ -151,6 +156,7 @@ impl Daemon {
             .await;
         self.drain_in_flight_wakes().await;
         self.drain_in_flight_watchers().await;
+        self.drain_in_flight_sources().await;
 
         Ok(executed)
     }
@@ -178,6 +184,7 @@ impl Daemon {
 
     pub async fn run_forever(&self) -> anyhow::Result<()> {
         self.sync_all_config_schedules().await?;
+        self.sync_all_config_sources().await?;
         let (shutdown_ipc, ipc_server) = self.start_ipc_server()?;
         let mut ipc_shutdown = shutdown_ipc.subscribe();
         let context = Arc::new(self.execution_context());
@@ -238,6 +245,7 @@ impl Daemon {
 
             if let Some(skip_agents) = skip_agents.as_ref() {
                 self.dispatch_due_watchers(skip_agents).await;
+                self.dispatch_due_sources().await;
                 if let Err(error) = self
                     .db
                     .fire_due_schedules_with_skip(now_epoch_ms(), skip_agents.clone())
@@ -337,6 +345,7 @@ impl Daemon {
         }
         self.abort_in_flight_wakes().await;
         self.abort_in_flight_watchers().await;
+        self.abort_in_flight_sources().await;
 
         if let Some(task) = hygiene_task.take() {
             if let Err(error) = task.await {
@@ -354,6 +363,12 @@ impl Daemon {
 
     async fn sync_all_config_schedules(&self) -> anyhow::Result<()> {
         sync_config_schedules(&self.db, &self.agents_snapshot()).await
+    }
+
+    async fn sync_all_config_sources(&self) -> anyhow::Result<()> {
+        let global = load_global_config(&self.paths.config_file())
+            .with_context(|| format!("load {}", self.paths.config_file().display()))?;
+        sync_all_config_sources(&self.db, &global.sources).await
     }
 
     fn agents_snapshot(&self) -> HashMap<String, AgentConfig> {
@@ -587,6 +602,58 @@ impl Daemon {
         }
     }
 
+    async fn dispatch_due_sources(&self) {
+        let mut in_flight = self.in_flight_sources.lock().await;
+        in_flight.retain(|_, handle| !handle.is_finished());
+
+        let sources = match self.db.claim_due_sources(now_epoch_ms()).await {
+            Ok(sources) => sources,
+            Err(error) => {
+                tracing::warn!(%error, "failed to claim due sources");
+                return;
+            }
+        };
+
+        for source in sources {
+            if in_flight.contains_key(&source.id) {
+                continue;
+            }
+            let paths = self.paths.clone();
+            let db = self.db.clone();
+            let agents = Arc::clone(&self.agents);
+            let ready_notify = Arc::clone(&self.ready_notify);
+            let source_id = source.id.clone();
+            let handle = tokio::spawn(async move {
+                crate::source::execute_source_check(&paths, &db, &agents, &source, &ready_notify)
+                    .await;
+            });
+            in_flight.insert(source_id, handle);
+        }
+    }
+
+    async fn drain_in_flight_sources(&self) {
+        let handles = {
+            let mut guard = self.in_flight_sources.lock().await;
+            guard.drain().map(|(_, handle)| handle).collect::<Vec<_>>()
+        };
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+
+    async fn abort_in_flight_sources(&self) {
+        let handles = {
+            let mut guard = self.in_flight_sources.lock().await;
+            guard.drain().map(|(_, handle)| handle).collect::<Vec<_>>()
+        };
+        for handle in &handles {
+            handle.abort();
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+
     async fn drain_in_flight_wakes(&self) {
         let handles = {
             let mut guard = self.in_flight_wakes.lock().await;
@@ -710,6 +777,32 @@ pub(crate) async fn sync_config_schedules(
         .await
         .context("disable config watchers for removed agents")?;
     Ok(())
+}
+
+pub(crate) async fn sync_all_config_sources(
+    db: &DbHandle,
+    sources: &[SourceConfig],
+) -> anyhow::Result<()> {
+    let now_ms = now_epoch_ms();
+    let mut synced = Vec::with_capacity(sources.len());
+
+    for source in sources {
+        let interval_secs = source
+            .interval_secs()
+            .with_context(|| format!("parse source '{}'", source.id))?;
+        let interval_ms = i64::try_from(interval_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+        synced.push(ConfigSourceSync {
+            id: source.id.clone(),
+            cmd: source.cmd.clone(),
+            interval_secs,
+            next_check_at: now_ms.saturating_add(interval_ms),
+            enabled: source.enabled,
+        });
+    }
+
+    db.sync_config_sources(synced)
+        .await
+        .context("sync config sources")
 }
 
 #[derive(Clone)]

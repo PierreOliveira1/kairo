@@ -251,6 +251,17 @@ pub struct WatcherRecord {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRecord {
+    pub id: String,
+    pub cmd: String,
+    pub interval_secs: u64,
+    pub cursor: Option<String>,
+    pub last_checked_at: Option<i64>,
+    pub next_check_at: i64,
+    pub enabled: bool,
+}
+
 pub fn now_epoch_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }

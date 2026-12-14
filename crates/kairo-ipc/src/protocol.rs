@@ -98,6 +98,10 @@ pub enum IpcRequest {
         run_token: String,
         only_enabled: bool,
     },
+    SourceList {
+        run_token: String,
+        only_enabled: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +195,17 @@ mod tests {
         assert!(json.contains(r#""op":"thread_list""#));
         assert!(json.contains(r#""status":"open""#));
         assert!(json.contains(r#""limit":20"#));
+    }
+
+    #[test]
+    fn source_list_request_serializes_as_snake_case() {
+        let list = IpcRequest::SourceList {
+            run_token: "rt_x".to_string(),
+            only_enabled: false,
+        };
+        let json = serde_json::to_string(&list).expect("serialize source list");
+        assert!(json.contains(r#""op":"source_list""#));
+        assert!(json.contains(r#""only_enabled":false"#));
     }
 
     #[test]

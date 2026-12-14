@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "kairo-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -788,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "kairo-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "cron",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "kairo-db"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "kairo-core",
  "rusqlite",
@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "kairo-ipc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "kairo-core",
  "serde",
